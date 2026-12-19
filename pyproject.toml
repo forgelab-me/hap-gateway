@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "hap-gateway"
-version = "0.1.0"
+version = "0.2.0"
 description = "Headless HomeKit (HAP over IP) controller exposed as a small authenticated HTTP API with a server-sent-events stream."
 readme = "README.md"
 license = "MIT"

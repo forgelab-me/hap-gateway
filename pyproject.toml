@@ -1,0 +1,50 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "hap-gateway"
+version = "0.1.0"
+description = "Headless HomeKit (HAP over IP) controller exposed as a small authenticated HTTP API with a server-sent-events stream."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "ForgeLab" }]
+keywords = ["homekit", "hap", "homekit-accessory-protocol", "api", "iot", "home-automation", "aiohomekit"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Framework :: FastAPI",
+    "Intended Audience :: End Users/Desktop",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Home Automation",
+]
+requires-python = ">=3.11"
+dependencies = [
+    "aiohomekit>=4.0.1,<5",
+    "fastapi>=0.115",
+    "uvicorn>=0.30",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "pytest-asyncio>=0.24", "httpx>=0.27"]
+
+[project.urls]
+Homepage = "https://github.com/forgelab-me/hap-gateway"
+Issues = "https://github.com/forgelab-me/hap-gateway/issues"
+Changelog = "https://github.com/forgelab-me/hap-gateway/blob/main/CHANGELOG.md"
+
+[project.scripts]
+hap-gateway = "hap_gateway.__main__:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/hap_gateway"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+pythonpath = ["src"]

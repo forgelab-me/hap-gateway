@@ -1,0 +1,16 @@
+.venv
+.git
+.github
+.pytest_cache
+data
+tests
+proto
+__pycache__
+*.pyc
+.env
+*.pem
+*.crt
+*.key
+dist
+build
+*.egg-info

@@ -1,0 +1,47 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    # A new advisory can hit the dependencies without any commit: audit them weekly.
+    - cron: "23 5 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.13"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install
+        run: pip install -e '.[dev]'
+      - name: pytest
+        run: pytest -q
+
+  audit:
+    # The versions the image really ships (requirements.lock), checked against known advisories.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pypa/gh-action-pip-audit@v1.1.0
+        with:
+          inputs: requirements.lock
+          # orjson (pulled in by aiohomekit) has no fixed release yet: 3.13.0 is the latest. Drop these
+          # as soon as a newer orjson is out (Renovate will propose it).
+          ignore-vulns: |
+            PYSEC-2026-4403
+            PYSEC-2026-4404
+            PYSEC-2026-4405
+            PYSEC-2026-4406

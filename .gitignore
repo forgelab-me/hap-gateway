@@ -1,0 +1,16 @@
+.venv/
+__pycache__/
+.pytest_cache/
+*.egg-info/
+/build/
+/dist/
+
+# Pairing keys = the controller's private key. Never commit.
+data/
+
+# Local configuration and secrets: never commit these.
+.env
+/secrets/
+*.pem
+*.crt
+*.key

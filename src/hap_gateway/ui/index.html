@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>hap-gateway</title>
+  <link rel="stylesheet" href="app.css">
+</head>
+<body>
+  <section id="auth" class="login" hidden>
+    <form id="login-form" class="card" hidden>
+      <h1>hap-gateway</h1>
+      <p class="muted">Sign in to continue.</p>
+      <label for="login-user">Username</label>
+      <input id="login-user" autocomplete="username" autocapitalize="none" spellcheck="false" required>
+      <label for="login-password">Password</label>
+      <input id="login-password" type="password" autocomplete="current-password" required>
+      <p id="login-error" class="error" role="alert" hidden></p>
+      <button type="submit" class="primary">Sign in</button>
+    </form>
+
+    <form id="setup-form" class="card" hidden>
+      <h1>Welcome to hap-gateway</h1>
+      <p class="muted">No account exists yet. Create the first administrator. To prove you own this host, paste the
+        bootstrap token: the <code>HAPGW_TOKEN</code> value, or the content of <code>&lt;data&gt;/api-token</code>
+        (in the container: <code>docker exec hap-gateway cat /data/api-token</code>).</p>
+      <label for="setup-token">Bootstrap token</label>
+      <input id="setup-token" type="password" autocomplete="off" spellcheck="false" required>
+      <label for="setup-user">Administrator username</label>
+      <input id="setup-user" autocomplete="username" autocapitalize="none" spellcheck="false" required>
+      <label for="setup-password">Password (10 characters or more)</label>
+      <input id="setup-password" type="password" autocomplete="new-password" minlength="10" required>
+      <label for="setup-confirm">Repeat the password</label>
+      <input id="setup-confirm" type="password" autocomplete="new-password" minlength="10" required>
+      <p id="setup-error" class="error" role="alert" hidden></p>
+      <button type="submit" class="primary">Create administrator</button>
+    </form>
+  </section>
+
+  <div id="app" hidden>
+    <header class="bar">
+      <h1>hap-gateway</h1>
+      <nav id="tabs" role="tablist"></nav>
+      <span id="live" class="live" title="Live updates"><i></i><span>offline</span></span>
+      <span id="whoami" class="muted"></span>
+      <button id="logout" class="link">Sign out</button>
+    </header>
+    <main id="view"></main>
+  </div>
+
+  <div id="toasts" class="toasts" aria-live="polite"></div>
+  <script src="app.js"></script>
+</body>
+</html>

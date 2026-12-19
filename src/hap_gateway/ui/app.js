@@ -1,0 +1,705 @@
+"use strict";
+/* hap-gateway admin UI. No framework, no inline script, and API data only ever reaches the page through
+   text nodes and DOM properties (never parsed as HTML), so a hostile accessory name cannot inject markup.
+   Authentication is the HttpOnly session cookie set by /v1/auth/login: no credential ever lives in script. */
+(() => {
+  const UNITS = { celsius: "°C", fahrenheit: "°F", percentage: "%", seconds: " s", arcdegrees: "°", lux: " lux" };
+  const LABELS = {
+    heating_cooling_target: { 0: "Off", 1: "Heat", 2: "Cool", 3: "Auto" },
+    heating_cooling_current: { 0: "Off", 1: "Heating", 2: "Cooling" },
+    temperature_units: { 0: "Celsius", 1: "Fahrenheit" },
+    fan_state_current: { 0: "Inactive", 1: "Idle", 2: "Blowing" },
+    fan_state_target: { 0: "Manual", 1: "Auto" },
+  };
+  const ROLE_HELP = { admin: "everything, including accounts and API keys", operator: "read and change values", viewer: "read only" };
+
+  const state = {
+    me: null, // who we are: { name, role, scopes, ... } from /v1/auth/me
+    tab: "accessories",
+    accessories: [],
+    index: new Map(), // "pairing/aid/iid" -> characteristic object (shared with the rendered rows)
+    cells: new Map(), // same key -> { valueEl, inputEl }
+    open: new Set(),
+    openPair: null, // device id whose pairing form is open (pauses auto-refresh of the network tab)
+    newKey: null, // a just-created API key, shown once until dismissed
+    filter: "",
+    showAll: false,
+    timer: null,
+    eventsAbort: null,
+  };
+
+  const $ = (sel, root = document) => root.querySelector(sel);
+  const can = (scope) => !!state.me && state.me.scopes.includes(scope);
+  const TABS = [
+    { id: "accessories", label: "Accessories", show: () => can("accessories:read"), load: () => loadAccessories() },
+    { id: "pairings", label: "Pairings", show: () => can("pairings:read"), load: () => loadPairings(), poll: 5000 },
+    { id: "network", label: "Network", show: () => can("pairings:read"), load: () => loadNetwork(), poll: 4000 },
+    { id: "access", label: "Access", show: () => can("admin"), load: () => loadAccess() },
+    { id: "account", label: "Account", show: () => true, load: () => renderAccount() },
+  ];
+
+  function h(tag, attrs, ...kids) {
+    const el = document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs || {})) {
+      if (v == null || v === false) continue;
+      if (k === "class") el.className = v;
+      else if (k.startsWith("on")) el.addEventListener(k.slice(2), v);
+      else if (k in el) el[k] = v;
+      else el.setAttribute(k, v === true ? "" : v);
+    }
+    for (const kid of kids.flat()) if (kid != null && kid !== false) el.append(kid);
+    return el;
+  }
+
+  function toast(message, bad = false) {
+    const t = h("div", { class: "toast" + (bad ? " bad" : "") }, message);
+    $("#toasts").append(t);
+    setTimeout(() => t.remove(), bad ? 8000 : 3000);
+  }
+
+  async function api(method, path, body, { quiet401 = false } = {}) {
+    const res = await fetch(path, {
+      method,
+      // The custom header is what lets the server accept a cookie-authenticated request that changes state.
+      headers: { "X-Requested-With": "hap-gateway", ...(body !== undefined ? { "Content-Type": "application/json" } : {}) },
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    if (res.status === 401 && !quiet401) {
+      sessionEnded();
+      throw new Error("unauthorized");
+    }
+    if (res.status === 204) return null;
+    let data = null;
+    try { data = await res.json(); } catch { /* not JSON */ }
+    if (!res.ok) {
+      const err = new Error(data?.error?.message ?? data?.detail?.[0]?.msg ?? `HTTP ${res.status}`);
+      err.status = res.status;
+      throw err;
+    }
+    return data;
+  }
+
+  const isAuthError = (e) => e.message === "unauthorized";
+  const fmtTime = (iso, never = "—") => (iso ? new Date(iso).toLocaleString() : never);
+
+  // ----------------------------------------------------------------------------- formatting
+
+  const humanize = (type) => (/^[0-9A-F]{8}-/i.test(type) ? type : type.replace(/_/g, " ").replace(/^./, (c) => c.toUpperCase()));
+
+  function formatValue(ch) {
+    if (!ch.readable) return "write-only";
+    const v = ch.value;
+    if (v === null || v === undefined) return "—";
+    if (ch.format === "tlv8" || ch.format === "data") return "(binary)";
+    const label = LABELS[ch.type]?.[v];
+    if (label) return `${label} (${v})`;
+    if (ch.format === "bool") return v ? "on" : "off";
+    if (typeof v === "number") return `${Number.isInteger(v) ? v : Math.round(v * 100) / 100}${UNITS[ch.unit] ?? (ch.unit ? " " + ch.unit : "")}`;
+    return String(v);
+  }
+
+  const slug = (name) => name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 32) || "device";
+  const key = (pairing, aid, iid) => `${pairing}/${aid}/${iid}`;
+
+  // ----------------------------------------------------------------------------- sign in / out
+
+  function showAuth(mode, message) {
+    stopEverything();
+    $("#app").hidden = true;
+    $("#auth").hidden = false;
+    $("#login-form").hidden = mode !== "login";
+    $("#setup-form").hidden = mode !== "setup";
+    for (const id of ["login-error", "setup-error"]) { $("#" + id).hidden = true; }
+    if (message) {
+      const err = $(mode === "setup" ? "#setup-error" : "#login-error");
+      err.textContent = message;
+      err.hidden = false;
+    }
+    $(mode === "setup" ? "#setup-token" : "#login-user").focus();
+  }
+
+  function sessionEnded() {
+    state.me = null;
+    showAuth("login", "Your session has ended. Sign in again.");
+  }
+
+  async function boot() {
+    let status;
+    try { status = await (await fetch("/v1/auth/status")).json(); } catch { return showAuth("login", "Could not reach the gateway."); }
+    if (status.setup_required) return showAuth("setup");
+    try {
+      state.me = await api("GET", "/v1/auth/me", undefined, { quiet401: true });
+    } catch {
+      return showAuth("login");
+    }
+    showApp();
+  }
+
+  async function signOut() {
+    try { await api("POST", "/v1/auth/logout", undefined, { quiet401: true }); } catch { /* signing out anyway */ }
+    state.me = null;
+    showAuth("login");
+  }
+
+  function stopEverything() {
+    clearInterval(state.timer);
+    state.timer = null;
+    state.eventsAbort?.abort();
+    state.eventsAbort = null;
+    state.newKey = null;
+    setLive(false);
+  }
+
+  function showApp() {
+    $("#auth").hidden = true;
+    $("#app").hidden = false;
+    $("#whoami").textContent = `${state.me.name} · ${state.me.role ?? state.me.kind}`;
+    const tabs = TABS.filter((t) => t.show());
+    $("#tabs").replaceChildren(...tabs.map((t) => h("button", { role: "tab", "data-tab": t.id, onclick: () => switchTab(t.id) }, t.label)));
+    if (can("accessories:read")) startEvents();
+    switchTab(tabs.some((t) => t.id === state.tab) ? state.tab : tabs[0].id);
+  }
+
+  // ----------------------------------------------------------------------------- live events
+
+  function setLive(on) {
+    const el = $("#live");
+    el.classList.toggle("on", on);
+    $("span", el).textContent = on ? "live" : "offline";
+  }
+
+  async function startEvents() {
+    const abort = new AbortController();
+    state.eventsAbort = abort;
+    let first = true;
+    while (!abort.signal.aborted) {
+      try {
+        const res = await fetch("/v1/events", { signal: abort.signal });
+        if (res.status === 401) return sessionEnded();
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        setLive(true);
+        if (!first && state.tab === "accessories") loadAccessories(); // catch up on what we missed
+        first = false;
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buf = "";
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buf += decoder.decode(value, { stream: true });
+          let i;
+          while ((i = buf.indexOf("\n\n")) >= 0) {
+            handleEvent(buf.slice(0, i));
+            buf = buf.slice(i + 2);
+          }
+        }
+      } catch (e) {
+        if (abort.signal.aborted) return;
+      }
+      setLive(false);
+      await new Promise((r) => setTimeout(r, 3000));
+    }
+  }
+
+  function handleEvent(block) {
+    let name = "message";
+    let data = "";
+    for (const line of block.split("\n")) {
+      if (line.startsWith("event:")) name = line.slice(6).trim();
+      else if (line.startsWith("data:")) data += line.slice(5).trim();
+    }
+    if (name !== "characteristic" || !data) return;
+    try {
+      const e = JSON.parse(data);
+      applyValue(e.pairing, e.aid, e.iid, e.value);
+    } catch { /* ignore a malformed event */ }
+  }
+
+  function applyValue(pairing, aid, iid, value) {
+    const k = key(pairing, aid, iid);
+    const ch = state.index.get(k);
+    if (!ch) return;
+    ch.value = value;
+    const cell = state.cells.get(k);
+    if (!cell || !cell.valueEl.isConnected) return;
+    cell.valueEl.textContent = formatValue(ch);
+    cell.valueEl.classList.remove("flash");
+    void cell.valueEl.offsetWidth; // restart the animation
+    cell.valueEl.classList.add("flash");
+    const input = cell.inputEl;
+    if (input && document.activeElement !== input) {
+      if (input.type === "checkbox") input.checked = !!value;
+      else input.value = value ?? "";
+    }
+  }
+
+  // ----------------------------------------------------------------------------- tabs
+
+  function switchTab(name) {
+    state.tab = name;
+    clearInterval(state.timer);
+    state.timer = null;
+    for (const b of document.querySelectorAll("#tabs button")) b.setAttribute("aria-selected", String(b.dataset.tab === name));
+    const tab = TABS.find((t) => t.id === name);
+    tab.load();
+    if (tab.poll) state.timer = setInterval(tab.load, tab.poll);
+  }
+
+  const view = () => $("#view");
+  const guard = (fn) => async () => {
+    try { await fn(); } catch (e) { if (!isAuthError(e)) view().replaceChildren(h("p", { class: "empty error" }, `Could not load: ${e.message}`)); }
+  };
+
+  // ----------------------------------------------------------------------------- dialogs
+
+  /** Modal password prompt (a native prompt() would show the password in clear). Resolves to the text or null. */
+  function askPassword(title) {
+    return new Promise((resolve) => {
+      const pw = h("input", { type: "password", autocomplete: "new-password", minLength: 10, required: true, id: "dlg-pw" });
+      const again = h("input", { type: "password", autocomplete: "new-password", minLength: 10, required: true, id: "dlg-pw2" });
+      const error = h("p", { class: "error", hidden: true, role: "alert" });
+      const dialog = h("dialog", {},
+        h("form", { method: "dialog", onsubmit: (ev) => {
+          ev.preventDefault();
+          if (pw.value !== again.value) { error.textContent = "The two passwords differ."; error.hidden = false; return; }
+          dialog.close(pw.value);
+        } },
+          h("h2", { style: "margin-top:0" }, title),
+          h("label", { for: "dlg-pw" }, "New password (10 characters or more)"), pw,
+          h("label", { for: "dlg-pw2" }, "Repeat it"), again, error,
+          h("div", { class: "buttons" },
+            h("button", { type: "button", onclick: () => dialog.close("") }, "Cancel"),
+            h("button", { type: "submit", class: "primary" }, "Save"))));
+      dialog.addEventListener("close", () => { resolve(dialog.returnValue || null); dialog.remove(); });
+      document.body.append(dialog);
+      dialog.showModal();
+      pw.focus();
+    });
+  }
+
+  // ----------------------------------------------------------------------------- network
+
+  const loadNetwork = guard(async () => {
+    if (state.openPair) return; // do not wipe a form being filled in
+    const items = await api("GET", "/v1/discovery");
+    if (state.tab !== "network" || state.openPair) return;
+    if (!items.length) {
+      view().replaceChildren(h("p", { class: "empty" }, "No HomeKit accessory announced on the network yet. If the gateway runs in a container, it needs host networking to see multicast DNS."));
+      return;
+    }
+    const rows = items.map((d) => {
+      let badge;
+      let action = null;
+      if (d.pairing) badge = h("span", { class: "badge ok" }, `Managed as ${d.pairing}`);
+      else if (!d.paired_to_a_controller) {
+        badge = h("span", { class: "badge warn" }, "Ready to pair");
+        if (can("pairings:manage")) action = h("button", { class: "primary", onclick: () => openPairForm(d) }, "Pair…");
+      } else {
+        badge = h("span", { class: "badge off", title: "Remove it from its current controller, or reset its HomeKit pairing, to pair it here." }, "Paired to another controller");
+      }
+      return h("tr", { id: "dev-" + d.device_id.replace(/[^0-9a-z]/g, "") },
+        h("td", {}, h("b", {}, d.name), h("div", { class: "muted mono" }, d.device_id)),
+        h("td", {}, d.category.replace(/_/g, " ")),
+        h("td", { class: "mono" }, `${d.addresses.join(", ") || "?"}:${d.port}`),
+        h("td", {}, badge),
+        h("td", { class: "pair-cell" }, action));
+    });
+    view().replaceChildren(
+      h("table", {}, h("thead", {}, h("tr", {}, ["Accessory", "Category", "Address", "Status", ""].map((t) => h("th", {}, t)))), h("tbody", {}, rows)));
+  });
+
+  function openPairForm(d) {
+    state.openPair = d.device_id;
+    const row = document.getElementById("dev-" + d.device_id.replace(/[^0-9a-z]/g, ""));
+    const cell = $(".pair-cell", row);
+    const code = h("input", { type: "text", inputmode: "numeric", autocomplete: "off", placeholder: "123-45-678", maxLength: 11, required: true, id: "pair-code" });
+    const alias = h("input", { type: "text", value: slug(d.name), pattern: "[a-z0-9][a-z0-9_\\-]{0,31}", required: true, id: "pair-alias" });
+    const status = h("span", { class: "muted" });
+    const submit = h("button", { type: "submit", class: "primary" }, "Pair");
+    const cancel = h("button", { type: "button", onclick: () => { state.openPair = null; loadNetwork(); } }, "Cancel");
+    const form = h("form", { class: "pair-form", onsubmit: async (ev) => {
+      ev.preventDefault();
+      submit.disabled = cancel.disabled = code.disabled = alias.disabled = true;
+      status.textContent = "Pairing… this can take up to 40 seconds.";
+      try {
+        await api("POST", "/v1/pairings", { device_id: d.device_id, setup_code: code.value, alias: alias.value });
+        toast(`Paired as “${alias.value}”.`);
+        state.openPair = null;
+        switchTab("pairings");
+      } catch (e) {
+        if (isAuthError(e)) return;
+        toast(e.message, true);
+        status.textContent = "";
+        submit.disabled = cancel.disabled = code.disabled = alias.disabled = false;
+      }
+    } },
+      h("div", { class: "field" }, h("label", { for: "pair-code" }, "Setup code (8 digits)"), code),
+      h("div", { class: "field" }, h("label", { for: "pair-alias" }, "Local name"), alias),
+      submit, cancel, status);
+    cell.replaceChildren(form);
+    code.focus();
+  }
+
+  // ----------------------------------------------------------------------------- pairings
+
+  const loadPairings = guard(async () => {
+    const items = await api("GET", "/v1/pairings");
+    if (state.tab !== "pairings") return;
+    if (!items.length) {
+      view().replaceChildren(h("p", { class: "empty" }, "No pairing yet. Pair an accessory from the Network tab."));
+      return;
+    }
+    view().replaceChildren(...items.map((p) => h("div", { class: "card pairing-card" },
+      h("div", {},
+        h("b", {}, p.name || p.alias), " ",
+        p.available ? h("span", { class: "badge ok" }, "connected") : h("span", { class: "badge bad" }, "unavailable"),
+        h("dl", {},
+          h("dt", {}, "Alias"), h("dd", { class: "mono" }, p.alias),
+          h("dt", {}, "Device id"), h("dd", { class: "mono" }, p.device_id),
+          h("dt", {}, "Model"), h("dd", {}, p.model || "—"),
+          h("dt", {}, "Accessories"), h("dd", {}, String(p.accessory_count)),
+          h("dt", {}, "Updated"), h("dd", {}, fmtTime(p.updated_at)),
+          p.last_error ? [h("dt", {}, "Last error"), h("dd", { class: "error" }, p.last_error)] : null)),
+      can("pairings:manage") ? h("button", { class: "danger", onclick: () => removePairing(p) }, "Remove") : null)));
+  });
+
+  async function removePairing(p) {
+    if (!confirm(`Remove the pairing “${p.alias}”?\n\nThe accessory is unpaired from this gateway and will accept a new controller.`)) return;
+    try {
+      await api("DELETE", `/v1/pairings/${encodeURIComponent(p.alias)}`);
+      toast(`Removed “${p.alias}”.`);
+    } catch (e) {
+      if (isAuthError(e)) return;
+      if (!confirm(`${e.message}\n\nForget it locally anyway? The accessory would stay paired to keys nobody holds, and would need a manual HomeKit reset.`)) return;
+      try {
+        await api("DELETE", `/v1/pairings/${encodeURIComponent(p.alias)}?force=true`);
+        toast(`Forgot “${p.alias}” locally.`);
+      } catch (e2) { toast(e2.message, true); return; }
+    }
+    loadPairings();
+  }
+
+  // ----------------------------------------------------------------------------- accessories
+
+  const loadAccessories = guard(async () => {
+    const accessories = await api("GET", "/v1/accessories");
+    state.accessories = accessories;
+    state.index.clear();
+    state.cells.clear();
+    for (const acc of accessories) for (const svc of acc.services) for (const ch of svc.characteristics) state.index.set(key(acc.pairing, acc.aid, ch.iid), ch);
+    if (state.tab === "accessories") renderAccessories();
+  });
+
+  function renderAccessories() {
+    state.cells.clear();
+    if (!state.accessories.length) {
+      view().replaceChildren(h("p", { class: "empty" }, can("pairings:read")
+        ? "No accessory to show. Pair one from the Network tab, or wait while a pairing connects."
+        : "No accessory to show."));
+      return;
+    }
+    const search = h("input", { type: "search", placeholder: "Filter characteristics…", value: state.filter, "aria-label": "Filter characteristics", oninput: (e) => { state.filter = e.target.value; redraw(); } });
+    const all = h("input", { type: "checkbox", checked: state.showAll, onchange: (e) => { state.showAll = e.target.checked; redraw(); } });
+    const list = h("div", {});
+    const redraw = () => { state.cells.clear(); list.replaceChildren(...state.accessories.map((a, i) => accessoryEl(a, i === 0))); };
+    view().replaceChildren(h("div", { class: "toolbar" }, search, h("label", {}, all, "Show hidden and binary")), list);
+    redraw();
+    search.focus();
+    search.setSelectionRange(search.value.length, search.value.length);
+  }
+
+  function accessoryEl(acc, openByDefault) {
+    const id = `${acc.pairing}/${acc.aid}`;
+    const filter = state.filter.trim().toLowerCase();
+    const services = acc.services.map((svc) => serviceEl(acc, svc, filter)).filter(Boolean);
+    if (!services.length) return null;
+    const el = h("details", { class: "acc", open: state.open.has(id) || (openByDefault && !state.open.has("seen")) || !!filter },
+      h("summary", {}, h("span", { class: "name" }, acc.name || `Accessory ${acc.aid}`),
+        h("span", { class: "muted" }, [acc.manufacturer, acc.model].filter(Boolean).join(" · ")),
+        h("span", { class: "muted mono" }, `${acc.pairing} · aid ${acc.aid}`),
+        acc.available ? null : h("span", { class: "badge bad" }, "unavailable — showing last known values")),
+      services);
+    el.addEventListener("toggle", () => { state.open.add("seen"); el.open ? state.open.add(id) : state.open.delete(id); });
+    return el;
+  }
+
+  function serviceEl(acc, svc, filter) {
+    const chars = svc.characteristics.filter((ch) => {
+      const advanced = ch.perms.includes("hd") || ch.format === "tlv8" || ch.format === "data";
+      if (advanced && !state.showAll) return false;
+      return !filter || `${ch.type} ${svc.type}`.toLowerCase().includes(filter);
+    });
+    if (!chars.length) return null;
+    const id = `${acc.pairing}/${acc.aid}/${svc.iid}`;
+    const el = h("details", { class: "svc", open: state.open.has(id) || (svc.primary && !state.open.has("seen")) || !!filter },
+      h("summary", {}, h("b", {}, humanize(svc.type)), svc.primary ? " · primary" : ""),
+      h("table", { class: "chars" }, h("tbody", {}, chars.map((ch) => rowEl(acc, ch)))));
+    el.addEventListener("toggle", () => { state.open.add("seen"); el.open ? state.open.add(id) : state.open.delete(id); });
+    return el;
+  }
+
+  function rowEl(acc, ch) {
+    const k = key(acc.pairing, acc.aid, ch.iid);
+    const valueEl = h("span", { class: "val" }, formatValue(ch));
+    const cell = { valueEl, inputEl: null };
+    state.cells.set(k, cell);
+    state.index.set(k, ch);
+    const send = async (value) => {
+      try {
+        const updated = await api("PUT", `/v1/pairings/${encodeURIComponent(acc.pairing)}/accessories/${acc.aid}/characteristics/${ch.iid}`, { value });
+        applyValue(acc.pairing, acc.aid, ch.iid, updated.value);
+        toast(`${humanize(ch.type)} set.`);
+      } catch (e) {
+        if (isAuthError(e)) return;
+        toast(`${humanize(ch.type)}: ${e.message}`, true);
+        // put the control back to what the accessory has, even though the user is still focused in it
+        const input = cell.inputEl;
+        if (input && ch.readable) {
+          if (input.type === "checkbox") input.checked = !!ch.value;
+          else input.value = ch.value ?? "";
+        }
+      }
+    };
+    return h("tr", {},
+      h("td", { class: "type" }, humanize(ch.type), h("small", {}, `iid ${ch.iid}${ch.min !== undefined ? ` · ${ch.min}–${ch.max}` : ""}`)),
+      h("td", {}, valueEl),
+      h("td", {}, editorEl(ch, cell, send)));
+  }
+
+  function editorEl(ch, cell, send) {
+    if (!ch.writable || !can("accessories:write")) return h("div", { class: "edit" }, h("span", { class: "ro" }, ch.readable ? "read-only" : ""));
+    if (ch.format === "tlv8" || ch.format === "data") return h("div", { class: "edit" }, h("span", { class: "ro" }, "binary"));
+    if (ch.format === "bool") {
+      if (!ch.readable) return h("div", { class: "edit" }, h("button", { onclick: () => send(true) }, "Trigger"));
+      const box = h("input", { type: "checkbox", checked: !!ch.value, "aria-label": humanize(ch.type), onchange: (e) => send(e.target.checked) });
+      cell.inputEl = box;
+      return h("div", { class: "edit" }, box);
+    }
+    // Enumerations: the accessory's valid-values, or (for characteristics whose meaning we know) the labelled values within range.
+    const options = ch.valid_values ?? (LABELS[ch.type]
+      ? Object.keys(LABELS[ch.type]).map(Number).filter((v) => (ch.min === undefined || v >= ch.min) && (ch.max === undefined || v <= ch.max))
+      : null);
+    if (options) {
+      const select = h("select", { "aria-label": humanize(ch.type) },
+        ch.readable ? null : h("option", { value: "" }, "Choose…"),
+        options.map((v) => h("option", { value: String(v), selected: ch.readable && v === ch.value }, LABELS[ch.type]?.[v] ? `${LABELS[ch.type][v]} (${v})` : String(v))));
+      cell.inputEl = select;
+      if (ch.readable) {
+        select.onchange = () => send(Number(select.value));
+        return h("div", { class: "edit" }, select);
+      }
+      return h("div", { class: "edit" }, select, h("button", { onclick: () => select.value !== "" && send(Number(select.value)) }, "Send"));
+    }
+    const numeric = ch.format !== "string";
+    const input = h("input", {
+      type: numeric ? "number" : "text", "aria-label": humanize(ch.type),
+      min: ch.min, max: ch.max, step: ch.step ?? (numeric && ch.format !== "float" ? 1 : "any"),
+      value: ch.readable && ch.value != null ? ch.value : "", placeholder: ch.readable ? "" : "write-only",
+    });
+    cell.inputEl = input;
+    const go = () => { if (input.value === "") return; send(numeric ? Number(input.value) : input.value); };
+    input.addEventListener("keydown", (e) => { if (e.key === "Enter") go(); });
+    return h("div", { class: "edit" }, input, h("button", { onclick: go }, ch.readable ? "Set" : "Send"));
+  }
+
+  // ----------------------------------------------------------------------------- access (admin)
+
+  const loadAccess = guard(async () => {
+    const [users, keys, scopes, pairings] = await Promise.all([
+      api("GET", "/v1/users"), api("GET", "/v1/keys"), api("GET", "/v1/auth/scopes"), api("GET", "/v1/pairings"),
+    ]);
+    if (state.tab !== "access") return;
+    view().replaceChildren(...[
+      state.newKey ? newKeyBanner() : null,
+      h("div", { class: "section-head" }, h("h2", {}, "Accounts")),
+      usersTable(users),
+      addUserForm(scopes),
+      h("div", { class: "section-head" }, h("h2", {}, "API keys")),
+      h("p", { class: "muted" }, "For programs. A key carries only the scopes you give it, optionally for some pairings only, and can expire. The secret is shown once, at creation."),
+      keysTable(keys),
+      addKeyForm(scopes, pairings)].filter(Boolean)); // replaceChildren(null) would insert the text "null"
+  });
+
+  function usersTable(users) {
+    const rows = users.map((u) => {
+      const mine = u.id === state.me.user_id;
+      const roleSel = h("select", { "aria-label": `Role of ${u.username}`, disabled: mine, onchange: async (e) => {
+        try { await api("PATCH", `/v1/users/${u.id}`, { role: e.target.value }); toast(`${u.username} is now ${e.target.value}.`); }
+        catch (err) { if (!isAuthError(err)) toast(err.message, true); }
+        loadAccess();
+      } }, Object.keys(ROLE_HELP).map((r) => h("option", { value: r, selected: r === u.role, title: ROLE_HELP[r] }, r)));
+      return h("tr", {},
+        h("td", {}, h("b", {}, u.username), mine ? h("span", { class: "muted" }, " (you)") : null),
+        h("td", {}, roleSel),
+        h("td", {}, u.disabled ? h("span", { class: "badge bad" }, "disabled") : h("span", { class: "badge ok" }, "active")),
+        h("td", { class: "nowrap" }, fmtTime(u.last_login_at, "never")),
+        h("td", {}, h("div", { class: "row-actions" },
+          h("button", { onclick: async () => {
+            const pw = await askPassword(`New password for ${u.username}`);
+            if (!pw) return;
+            try { await api("PATCH", `/v1/users/${u.id}`, { password: pw }); toast(`Password changed; ${u.username} was signed out.`); }
+            catch (err) { if (!isAuthError(err)) toast(err.message, true); }
+          } }, "Reset password"),
+          mine ? null : h("button", { onclick: async () => {
+            try { await api("PATCH", `/v1/users/${u.id}`, { disabled: !u.disabled }); } catch (err) { if (!isAuthError(err)) toast(err.message, true); }
+            loadAccess();
+          } }, u.disabled ? "Enable" : "Disable"),
+          mine ? null : h("button", { class: "danger", onclick: async () => {
+            if (!confirm(`Delete the account “${u.username}”?`)) return;
+            try { await api("DELETE", `/v1/users/${u.id}`); toast(`Deleted ${u.username}.`); } catch (err) { if (!isAuthError(err)) toast(err.message, true); }
+            loadAccess();
+          } }, "Delete"))));
+    });
+    return h("table", {}, h("thead", {}, h("tr", {}, ["Username", "Role", "Status", "Last sign-in", ""].map((t) => h("th", { class: t === "Last sign-in" ? "nowrap" : null }, t)))), h("tbody", {}, rows));
+  }
+
+  function addUserForm() {
+    const name = h("input", { id: "nu-name", autocomplete: "off", autocapitalize: "none", required: true });
+    const pw = h("input", { id: "nu-pw", type: "password", autocomplete: "new-password", minLength: 10, required: true });
+    const role = h("select", { id: "nu-role" }, Object.keys(ROLE_HELP).map((r) => h("option", { value: r, selected: r === "operator" }, `${r} — ${ROLE_HELP[r]}`)));
+    return h("form", { class: "card form-card", onsubmit: async (e) => {
+      e.preventDefault();
+      try {
+        await api("POST", "/v1/users", { username: name.value, password: pw.value, role: role.value });
+        toast(`Created ${name.value.trim().toLowerCase()}.`);
+        loadAccess();
+      } catch (err) { if (!isAuthError(err)) toast(err.message, true); }
+    } },
+      h("div", { class: "form-grid" },
+        h("div", { class: "field" }, h("label", { for: "nu-name" }, "New account: username"), name),
+        h("div", { class: "field" }, h("label", { for: "nu-pw" }, "Password (10+ characters)"), pw),
+        h("div", { class: "field" }, h("label", { for: "nu-role" }, "Role"), role),
+        h("div", { class: "field" }, h("button", { type: "submit", class: "primary" }, "Add account"))));
+  }
+
+  function keysTable(keys) {
+    if (!keys.length) return h("p", { class: "empty" }, "No API key yet.");
+    const rows = keys.map((k) => h("tr", {},
+      h("td", {}, h("b", {}, k.name), h("div", { class: "muted mono" }, k.prefix)),
+      h("td", {}, h("div", { class: "scopes" }, k.scopes.map((s) => h("span", { class: "badge off" }, s)))),
+      h("td", {}, k.pairings ? k.pairings.join(", ") : h("span", { class: "muted" }, "all")),
+      h("td", { class: "nowrap" }, h("div", {}, fmtTime(k.created_at)), h("div", { class: "muted" }, `by ${k.created_by}`)),
+      h("td", { class: "nowrap" }, fmtTime(k.last_used_at, "never")),
+      h("td", { class: "nowrap" }, fmtTime(k.expires_at, "never")),
+      h("td", {}, h("span", { class: "badge " + (k.status === "active" ? "ok" : "bad") }, k.status)),
+      h("td", {}, k.status === "revoked" ? null : h("button", { class: "danger", onclick: async () => {
+        if (!confirm(`Revoke the key “${k.name}”? Programs using it stop working immediately.`)) return;
+        try { await api("DELETE", `/v1/keys/${k.id}`); toast(`Revoked ${k.name}.`); } catch (err) { if (!isAuthError(err)) toast(err.message, true); }
+        loadAccess();
+      } }, "Revoke"))));
+    return h("table", {}, h("thead", {}, h("tr", {}, ["Key", "Scopes", "Pairings", "Created", "Last used", "Expires", "Status", ""].map((t) => h("th", { class: t === "Created" || t.endsWith("used") || t === "Expires" ? "nowrap" : null }, t)))), h("tbody", {}, rows));
+  }
+
+  function addKeyForm(scopes, pairings) {
+    const name = h("input", { id: "nk-name", placeholder: "e.g. my-script", required: true, maxLength: 64 });
+    const scopeBoxes = scopes.scopes.map((s) => ({ s, box: h("input", { type: "checkbox", value: s.name, checked: s.name === "accessories:read" }) }));
+    const allRadio = h("input", { type: "radio", name: "nk-restrict", value: "all", checked: true });
+    const someRadio = h("input", { type: "radio", name: "nk-restrict", value: "some" });
+    const aliasBoxes = pairings.map((p) => ({ p, box: h("input", { type: "checkbox", value: p.alias, disabled: true }) }));
+    const expiry = h("select", { id: "nk-exp" },
+      [["", "Never"], ["30", "30 days"], ["90", "90 days"], ["365", "1 year"]].map(([v, t]) => h("option", { value: v }, t)));
+
+    const sync = () => {
+      const manage = scopeBoxes.find((x) => x.s.name === "pairings:manage").box.checked;
+      if (manage) allRadio.checked = true;
+      someRadio.disabled = manage || !pairings.length;
+      for (const a of aliasBoxes) a.box.disabled = !someRadio.checked;
+    };
+    for (const x of scopeBoxes) x.box.addEventListener("change", sync);
+    allRadio.addEventListener("change", sync);
+    someRadio.addEventListener("change", sync);
+    sync();
+
+    return h("form", { class: "card form-card", onsubmit: async (e) => {
+      e.preventDefault();
+      const chosen = scopeBoxes.filter((x) => x.box.checked).map((x) => x.s.name);
+      if (!chosen.length) return toast("Give the key at least one scope.", true);
+      let restricted = null;
+      if (someRadio.checked) {
+        restricted = aliasBoxes.filter((a) => a.box.checked).map((a) => a.p.alias);
+        if (!restricted.length) return toast("Pick at least one pairing, or choose “All pairings”.", true);
+      }
+      try {
+        const created = await api("POST", "/v1/keys", { name: name.value, scopes: chosen, pairings: restricted, expires_in_days: expiry.value ? Number(expiry.value) : null });
+        state.newKey = created;
+        loadAccess();
+      } catch (err) { if (!isAuthError(err)) toast(err.message, true); }
+    } },
+      h("div", { class: "form-grid" },
+        h("div", { class: "field wide" }, h("label", { for: "nk-name" }, "New API key: name"), name),
+        h("div", { class: "field wide" }, h("label", {}, "Scopes"),
+          h("div", { class: "checks" }, scopeBoxes.map((x) => h("label", {}, x.box, h("span", {}, x.s.name, " ", h("small", {}, `— ${x.s.description}`)))))),
+        h("div", { class: "field wide" }, h("label", {}, "Pairings"),
+          h("div", { class: "radios" }, h("label", {}, allRadio, "All pairings"), h("label", {}, someRadio, "Only these…")),
+          pairings.length ? h("div", { class: "alias-list" }, aliasBoxes.map((a) => h("label", {}, a.box, a.p.alias))) : h("span", { class: "muted" }, "No pairing yet.")),
+        h("div", { class: "field" }, h("label", { for: "nk-exp" }, "Expires"), expiry),
+        h("div", { class: "field" }, h("button", { type: "submit", class: "primary" }, "Create key"))));
+  }
+
+  function newKeyBanner() {
+    const k = state.newKey;
+    const input = h("input", { readOnly: true, value: k.key, "aria-label": "The new API key" });
+    const copy = async () => {
+      try { await navigator.clipboard.writeText(k.key); toast("Key copied."); }
+      catch { input.select(); toast("Press Ctrl+C to copy the key.", false); }
+    };
+    return h("div", { class: "card banner" },
+      h("b", {}, `Key “${k.name}” created`),
+      h("p", { class: "muted" }, "Copy it now: this is the only time it is shown. It cannot be retrieved later, only replaced."),
+      h("div", { class: "secret" }, input, h("button", { onclick: copy }, "Copy")),
+      h("button", { onclick: () => { state.newKey = null; loadAccess(); } }, "I have saved it"));
+  }
+
+  // ----------------------------------------------------------------------------- account
+
+  function renderAccount() {
+    const cur = h("input", { id: "ap-cur", type: "password", autocomplete: "current-password", required: true });
+    const nw = h("input", { id: "ap-new", type: "password", autocomplete: "new-password", minLength: 10, required: true });
+    const again = h("input", { id: "ap-again", type: "password", autocomplete: "new-password", minLength: 10, required: true });
+    view().replaceChildren(
+      h("div", { class: "card" },
+        h("dl", { class: "kv" },
+          h("dt", {}, "Signed in as"), h("dd", {}, h("b", {}, state.me.name)),
+          h("dt", {}, "Role"), h("dd", {}, `${state.me.role} — ${ROLE_HELP[state.me.role] ?? ""}`),
+          h("dt", {}, "Permissions"), h("dd", {}, h("div", { class: "scopes" }, state.me.scopes.map((s) => h("span", { class: "badge off" }, s))))),
+        state.me.kind === "user" ? h("form", { onsubmit: async (e) => {
+          e.preventDefault();
+          if (nw.value !== again.value) return toast("The two new passwords differ.", true);
+          try {
+            await api("POST", "/v1/auth/password", { current_password: cur.value, new_password: nw.value });
+            cur.value = nw.value = again.value = "";
+            toast("Password changed. Your other sessions were signed out.");
+          } catch (err) { if (!isAuthError(err)) toast(err.message, true); }
+        } },
+          h("h2", {}, "Change password"),
+          h("div", { class: "form-grid" },
+            h("div", { class: "field" }, h("label", { for: "ap-cur" }, "Current password"), cur),
+            h("div", { class: "field" }, h("label", { for: "ap-new" }, "New password (10+ characters)"), nw),
+            h("div", { class: "field" }, h("label", { for: "ap-again" }, "Repeat the new password"), again),
+            h("div", { class: "field" }, h("button", { type: "submit", class: "primary" }, "Change password")))) : null));
+  }
+
+  // ----------------------------------------------------------------------------- boot
+
+  $("#login-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      await api("POST", "/v1/auth/login", { username: $("#login-user").value, password: $("#login-password").value }, { quiet401: true });
+      $("#login-password").value = "";
+      await boot();
+    } catch (err) { showAuth("login", err.message); }
+  });
+
+  $("#setup-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if ($("#setup-password").value !== $("#setup-confirm").value) return showAuth("setup", "The two passwords differ.");
+    try {
+      await api("POST", "/v1/auth/setup", { token: $("#setup-token").value.trim(), username: $("#setup-user").value, password: $("#setup-password").value }, { quiet401: true });
+      for (const id of ["setup-token", "setup-password", "setup-confirm"]) $("#" + id).value = "";
+      await boot();
+    } catch (err) { showAuth("setup", err.message); }
+  });
+
+  $("#logout").addEventListener("click", signOut);
+  boot();
+})();

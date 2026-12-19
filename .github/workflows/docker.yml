@@ -1,0 +1,89 @@
+name: Docker
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*.*.*"]
+  pull_request:
+  # Started by the Cut release workflow on the tag it has just created.
+  workflow_dispatch:
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: docker/setup-qemu-action@v4
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Log in to ghcr.io
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Image metadata
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
+            type=edge,branch=main
+            type=ref,event=pr
+
+      - name: Build (and push, except for pull requests)
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  smoke:
+    # Builds the image for the runner architecture and checks that it starts, serves the API
+    # and passes its own health check.
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - name: Build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          load: true
+          tags: hap-gateway:ci
+          cache-from: type=gha
+      - name: Start
+        run: |
+          docker volume create hapgw-ci
+          docker run -d --name hapgw -e HAPGW_TOKEN=ci-token -v hapgw-ci:/data -p 8480:8480 hap-gateway:ci
+      - name: Health check and API
+        run: |
+          for i in $(seq 1 30); do
+            curl -fsS http://127.0.0.1:8480/healthz && break
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:8480/healthz
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8480/v1/pairings)" = 401
+          curl -fsS -H "Authorization: Bearer ci-token" http://127.0.0.1:8480/v1/pairings
+          docker exec hapgw hap-gateway healthcheck
+      - name: Logs
+        if: failure()
+        run: docker logs hapgw

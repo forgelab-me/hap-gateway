@@ -23,6 +23,7 @@
     newKey: null, // a just-created API key, shown once until dismissed
     focusKey: false, // move the focus to the new-key banner on the next Access render
     filter: "",
+    mode: (() => { try { return localStorage.getItem("hapgw.mode") === "inspector" ? "inspector" : "controls"; } catch { return "controls"; } })(),
     sig: null, // signature of what the view shows, so polling does not rebuild an unchanged page
     showAll: false,
     timer: null,
@@ -238,15 +239,19 @@
     if (!ch) return;
     ch.value = value;
     const cell = state.cells.get(k);
-    if (!cell || !cell.valueEl.isConnected) return;
-    cell.valueEl.textContent = formatValue(ch);
-    cell.valueEl.classList.remove("flash");
-    void cell.valueEl.offsetWidth; // restart the animation
-    cell.valueEl.classList.add("flash");
+    if (!cell) return;
+    const el = cell.valueEl; // absent in the Controls view for a control that shows the value by itself
+    if (el?.isConnected) {
+      el.textContent = formatValue(ch);
+      el.classList.remove("flash");
+      void el.offsetWidth; // restart the animation
+      el.classList.add("flash");
+    } else if (!cell.inputEl?.isConnected) return;
     const input = cell.inputEl;
     if (input && document.activeElement !== input) {
       if (input.type === "checkbox") input.checked = !!value;
       else input.value = value ?? "";
+      cell.sync?.(value);
     }
   }
 
@@ -564,10 +569,67 @@
     const search = h("input", { type: "search", placeholder: "Filter by accessory, service, characteristic or value…", value: state.filter, "aria-label": "Filter accessories and characteristics", oninput: (e) => { state.filter = e.target.value; redraw(); } });
     const all = h("input", { type: "checkbox", checked: state.showAll, onchange: (e) => { state.showAll = e.target.checked; redraw(); } });
     const list = h("div", {});
-    const redraw = () => { state.cells.clear(); list.replaceChildren(...state.accessories.map((a, i) => accessoryEl(a, i === 0))); };
-    paint(null, [sectionTitle("Accessories"), h("div", { class: "toolbar" }, search, h("label", {}, all, "Show hidden and binary")), list]);
+    const redraw = () => {
+      state.cells.clear();
+      const cards = state.accessories.map((a, i) => (state.mode === "controls" ? controlCardEl(a) : accessoryEl(a, i === 0))).filter(Boolean);
+      list.replaceChildren(...(cards.length ? cards : [h("p", { class: "empty" }, "Nothing matches this filter.")]));
+    };
+    const modeButton = (id, label) => h("button", { type: "button", class: "seg", "aria-pressed": String(state.mode === id), "data-fk": "mode:" + id, onclick: () => {
+      state.mode = id;
+      try { localStorage.setItem("hapgw.mode", id); } catch { /* storage unavailable: the choice lasts until the page is closed */ }
+      accView = null;
+      renderAccessories();
+    } }, label);
+    paint(null, [sectionTitle("Accessories"), h("div", { class: "toolbar" }, search,
+      h("div", { class: "seg-group", role: "group", "aria-label": "View" }, modeButton("controls", "Controls"), modeButton("inspector", "Inspector")),
+      state.mode === "inspector" ? h("label", {}, all, "Show hidden and binary") : null), list]);
     redraw();
     accView = { list, redraw };
+  }
+
+  // The Controls view: what a person wants from a home app (switches, sliders, choices) without the protocol detail.
+  const INFO_SERVICES = new Set(["accessory_information", "protocol_information"]);
+  const INFO_CHARACTERISTICS = new Set(["name", "identify", "version", "manufacturer", "model", "serial_number", "firmware_revision", "hardware_revision", "accessory_flags", "product_data"]);
+  const isVendorType = (type) => /^[0-9A-F]{8}-/i.test(type);
+
+  function controlCardEl(acc) {
+    const filter = state.filter.trim().toLowerCase();
+    const terms = filter.split(/\s+/).filter(Boolean);
+    const accText = [acc.name, acc.manufacturer, acc.model, acc.pairing].filter(Boolean).join(" ").toLowerCase();
+    const sections = acc.services.filter((svc) => !INFO_SERVICES.has(svc.type)).map((svc) => {
+      const rows = svc.characteristics
+        .filter((ch) => !INFO_CHARACTERISTICS.has(ch.type) && !isVendorType(ch.type) && !ch.perms.includes("hd") && ch.format !== "tlv8" && ch.format !== "data")
+        .filter((ch) => !terms.length || terms.every((t) => accText.includes(t) || `${humanize(svc.type)} ${humanize(ch.type)} ${formatValue(ch)}`.toLowerCase().includes(t)))
+        .map((ch) => controlRowEl(acc, ch))
+        .filter(Boolean);
+      return rows.length ? h("div", { class: "ctl-service" }, h("h4", {}, humanize(svc.type)), rows) : null;
+    }).filter(Boolean);
+    if (!sections.length) return null;
+    return h("section", { class: "card ctl-card" },
+      h("div", { class: "ctl-head" },
+        h("h3", {}, acc.name || `Accessory ${acc.aid}`),
+        h("span", { class: "muted" }, [acc.manufacturer, acc.model].filter(Boolean).join(" · ")),
+        acc.available ? null : h("span", { class: "badge bad" }, "unavailable — showing last known values")),
+      sections);
+  }
+
+  function controlRowEl(acc, ch) {
+    const k = key(acc.pairing, acc.aid, ch.iid);
+    const cell = { valueEl: null, inputEl: null, key: k };
+    const editable = ch.writable && can("accessories:write");
+    if (!editable && !ch.readable) return null; // nothing to show and nothing to do
+    state.cells.set(k, cell);
+    state.index.set(k, ch);
+    let control;
+    if (editable) {
+      control = editorEl(ch, cell, makeSend(acc, ch, cell), true);
+    } else {
+      cell.valueEl = h("span", { class: "val" }, formatValue(ch));
+      control = h("div", { class: "edit" }, cell.valueEl);
+    }
+    const isChoice = !!(ch.valid_values || LABELS[ch.type]) || ch.format === "bool";
+    const limits = !isChoice && ch.min !== undefined && ch.max !== undefined ? h("small", {}, `${ch.min}–${ch.max}${UNITS[ch.unit] ?? ""}`) : null;
+    return h("div", { class: "ctl-row" }, h("div", { class: "ctl-label" }, humanize(ch.type), limits), control);
   }
 
   function accessoryEl(acc, openByDefault) {
@@ -605,13 +667,9 @@
     return el;
   }
 
-  function rowEl(acc, ch) {
-    const k = key(acc.pairing, acc.aid, ch.iid);
-    const valueEl = h("span", { class: "val" }, formatValue(ch));
-    const cell = { valueEl, inputEl: null, key: k };
-    state.cells.set(k, cell);
-    state.index.set(k, ch);
-    const send = (value, controls) => busy(controls, async () => {
+  /** The function that writes a value to one characteristic, locking `controls` while the request runs. */
+  function makeSend(acc, ch, cell) {
+    return (value, controls) => busy(controls, async () => {
       try {
         const updated = await api("PUT", `/v1/pairings/${encodeURIComponent(acc.pairing)}/accessories/${acc.aid}/characteristics/${ch.iid}`, { value });
         applyValue(acc.pairing, acc.aid, ch.iid, updated.value);
@@ -624,21 +682,34 @@
         if (input && ch.readable) {
           if (input.type === "checkbox") input.checked = !!ch.value;
           else input.value = ch.value ?? "";
+          cell.sync?.(ch.value);
         }
       }
     });
+  }
+
+  function rowEl(acc, ch) {
+    const k = key(acc.pairing, acc.aid, ch.iid);
+    const valueEl = h("span", { class: "val" }, formatValue(ch));
+    const cell = { valueEl, inputEl: null, key: k };
+    state.cells.set(k, cell);
+    state.index.set(k, ch);
+    const send = makeSend(acc, ch, cell);
     return h("tr", {},
       h("td", { class: "type" }, humanize(ch.type), h("small", {}, `iid ${ch.iid}${ch.min !== undefined ? ` · ${ch.min}–${ch.max}` : ""}`)),
       h("td", {}, valueEl),
       h("td", {}, editorEl(ch, cell, send)));
   }
 
-  function editorEl(ch, cell, send) {
+  /** The control that edits one characteristic. `compact` is the Controls view: no value text next to the control
+      (the control shows it), switches for booleans, a slider for percentages, labels without their numeric code. */
+  function editorEl(ch, cell, send, compact = false) {
     if (!ch.writable || !can("accessories:write")) return h("div", { class: "edit" }, h("span", { class: "ro" }, ch.readable ? "read-only" : ""));
     if (ch.format === "tlv8" || ch.format === "data") return h("div", { class: "edit" }, h("span", { class: "ro" }, "binary"));
     if (ch.format === "bool") {
       if (!ch.readable) return h("div", { class: "edit" }, h("button", { onclick: (e) => send(true, e.currentTarget) }, "Trigger"));
-      const box = h("input", { type: "checkbox", checked: !!ch.value, "aria-label": humanize(ch.type), "data-fk": "ch:" + cell.key, onchange: (e) => send(e.target.checked, e.target) });
+      const box = h("input", { type: "checkbox", checked: !!ch.value, "aria-label": humanize(ch.type), "data-fk": "ch:" + cell.key,
+        class: compact ? "switch" : null, role: compact ? "switch" : null, onchange: (e) => send(e.target.checked, e.target) });
       cell.inputEl = box;
       return h("div", { class: "edit" }, box);
     }
@@ -649,13 +720,25 @@
     if (options) {
       const select = h("select", { "aria-label": humanize(ch.type), "data-fk": "ch:" + cell.key },
         ch.readable ? null : h("option", { value: "" }, "Choose…"),
-        options.map((v) => h("option", { value: String(v), selected: ch.readable && v === ch.value }, LABELS[ch.type]?.[v] ? `${LABELS[ch.type][v]} (${v})` : String(v))));
+        options.map((v) => h("option", { value: String(v), selected: ch.readable && v === ch.value }, LABELS[ch.type]?.[v] ? (compact ? LABELS[ch.type][v] : `${LABELS[ch.type][v]} (${v})`) : String(v))));
       cell.inputEl = select;
       if (ch.readable) {
         select.onchange = () => send(Number(select.value), select);
         return h("div", { class: "edit" }, select);
       }
       return h("div", { class: "edit" }, select, h("button", { onclick: (e) => select.value !== "" && send(Number(select.value), [select, e.currentTarget]) }, "Send"));
+    }
+    if (compact && ch.unit === "percentage" && ch.readable && ch.min !== undefined && ch.max !== undefined) {
+      // A slider sends when released (change), after a short pause so the arrow keys do not send one request per step.
+      const out = h("output", { class: "val" }, formatValue(ch));
+      const slider = h("input", { type: "range", min: ch.min, max: ch.max, step: ch.step ?? 1, value: ch.value ?? ch.min, "aria-label": humanize(ch.type), "data-fk": "ch:" + cell.key });
+      let timer = null;
+      slider.addEventListener("input", () => { out.textContent = `${slider.value}%`; });
+      slider.addEventListener("change", () => { clearTimeout(timer); timer = setTimeout(() => send(Number(slider.value), slider), 300); });
+      cell.inputEl = slider;
+      cell.valueEl = out;
+      cell.sync = (v) => { out.textContent = formatValue({ ...ch, value: v }); };
+      return h("div", { class: "edit" }, slider, out);
     }
     const numeric = ch.format !== "string";
     const input = h("input", {
@@ -667,7 +750,8 @@
     const set = h("button", { onclick: () => go() }, ch.readable ? "Set" : "Send");
     const go = () => { if (input.value === "") return; send(numeric ? Number(input.value) : input.value, [input, set]); };
     input.addEventListener("keydown", (e) => { if (e.key === "Enter") go(); });
-    return h("div", { class: "edit" }, input, set);
+    const unit = compact && UNITS[ch.unit] ? h("span", { class: "muted" }, UNITS[ch.unit].trim()) : null;
+    return h("div", { class: "edit" }, input, unit, set);
   }
 
   // ----------------------------------------------------------------------------- access (admin)

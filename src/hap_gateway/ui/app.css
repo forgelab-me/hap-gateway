@@ -178,8 +178,36 @@ dialog .dlg-title { margin-top: 0; }
 dialog p { margin: .5rem 0; }
 .banner:focus { outline: 2px solid var(--accent); outline-offset: 2px; }
 
+/* ---- accessories: view switch and the Controls view */
+.seg-group { display: inline-flex; }
+.seg-group .seg { border-radius: 0; margin-left: -1px; }
+.seg-group .seg:first-child { border-radius: 6px 0 0 6px; margin-left: 0; }
+.seg-group .seg:last-child { border-radius: 0 6px 6px 0; }
+.seg[aria-pressed="true"] { background: var(--accent); color: var(--accent-text); border-color: var(--accent); position: relative; }
+
+.ctl-card { padding: 0; margin-bottom: .75rem; }
+.ctl-head { display: flex; gap: .6rem; align-items: baseline; flex-wrap: wrap; padding: .7rem 1rem; border-bottom: 1px solid var(--line); }
+.ctl-head h3 { margin: 0; font-size: 1rem; }
+.ctl-service { padding: .25rem 0 .4rem; border-bottom: 1px solid var(--line); }
+.ctl-service:last-child { border-bottom: 0; }
+.ctl-service h4 { margin: .5rem 1rem .1rem; font-size: .8125rem; font-weight: 600; text-transform: uppercase; letter-spacing: .03em; color: var(--muted); }
+.ctl-row { display: flex; justify-content: space-between; align-items: center; gap: 1rem; padding: .35rem 1rem; min-height: 2.75rem; }
+.ctl-label small { display: block; color: var(--muted); font-size: .78rem; }
+.ctl-row .edit { display: flex; gap: .5rem; align-items: center; justify-content: flex-end; flex-wrap: wrap; }
+.ctl-row .val { font-variant-numeric: tabular-nums; }
+.ctl-row .val.flash { animation: flash 1.2s ease-out; }
+.ctl-row input[type="number"], .ctl-row input[type="text"] { width: 7rem; }
+.ctl-row input[type="range"] { width: 10rem; min-height: 0; padding: 0; accent-color: var(--accent); }
+.ctl-row output { min-width: 3rem; text-align: right; }
+
+input.switch { --sw: 1.55rem; appearance: none; width: calc(var(--sw) * 1.8); height: var(--sw); min-height: 0; padding: 0; border-radius: 999px; border: 1px solid var(--line-strong); background: var(--field); position: relative; cursor: pointer; transition: background-color .15s; flex-shrink: 0; }
+input.switch::after { content: ""; position: absolute; top: 2px; left: 2px; width: calc(var(--sw) - 6px); height: calc(var(--sw) - 6px); border-radius: 50%; background: var(--line-strong); transition: transform .15s; }
+input.switch:checked { background: var(--accent); border-color: var(--accent); }
+input.switch:checked::after { background: var(--accent-text); transform: translateX(calc(var(--sw) * .8)); }
+@media (pointer: coarse) { input.switch { --sw: 1.9rem; width: calc(var(--sw) * 1.8); height: var(--sw); } }
+
 @media (prefers-reduced-motion: reduce) {
-  .chars .val.flash { animation: none; }
+  .chars .val.flash, .ctl-row .val.flash { animation: none; }
   button[aria-busy="true"]::before { animation: none; }
   * { transition-duration: .01ms !important; }
 }

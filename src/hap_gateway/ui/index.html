@@ -24,8 +24,12 @@
     <form id="setup-form" class="card" hidden>
       <h1>Welcome to hap-gateway</h1>
       <p class="muted">No account exists yet. Create the first administrator. To prove you own this host, paste the
-        bootstrap token: the <code>HAPGW_TOKEN</code> value, or the content of <code>&lt;data&gt;/api-token</code>
-        (in the container: <code>docker exec hap-gateway cat /data/api-token</code>).</p>
+        bootstrap token: the <code>HAPGW_TOKEN</code> value, or the content of <code>&lt;data&gt;/api-token</code>.
+        In the container, read it with:</p>
+      <div class="cmd">
+        <code id="setup-cmd">docker exec hap-gateway cat /data/api-token</code>
+        <button type="button" id="setup-copy" aria-label="Copy the command">Copy</button>
+      </div>
       <label for="setup-token">Bootstrap token</label>
       <input id="setup-token" type="password" autocomplete="off" spellcheck="false" required>
       <label for="setup-user">Administrator username</label>

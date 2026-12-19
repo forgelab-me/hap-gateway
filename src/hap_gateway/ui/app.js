@@ -22,6 +22,7 @@
     open: new Set(),
     openPair: null, // device id whose pairing form is open (pauses auto-refresh of the network tab)
     newKey: null, // a just-created API key, shown once until dismissed
+    focusKey: false, // move the focus to the new-key banner on the next Access render
     filter: "",
     sig: null, // signature of what the view shows, so polling does not rebuild an unchanged page
     showAll: false,
@@ -120,6 +121,10 @@
     $("#login-form").hidden = mode !== "login";
     $("#setup-form").hidden = mode !== "setup";
     for (const id of ["login-error", "setup-error"]) { $("#" + id).hidden = true; }
+    for (const input of document.querySelectorAll("#auth input[data-reveal]")) { // a revealed password must not stay revealed
+      input.type = "password";
+      input.parentNode.querySelector(".reveal").setAttribute("aria-pressed", "false");
+    }
     if (message) {
       const err = $(mode === "setup" ? "#setup-error" : "#login-error");
       err.textContent = message;
@@ -297,6 +302,63 @@
 
   // ----------------------------------------------------------------------------- dialogs
 
+  /** Lock the controls that started an action while it runs (no double submit) and mark them busy for assistive technology. */
+  async function busy(controls, fn) {
+    const list = [controls].flat().filter(Boolean);
+    const had = document.activeElement;
+    for (const c of list) { c.disabled = true; c.setAttribute("aria-busy", "true"); }
+    try {
+      return await fn();
+    } finally {
+      for (const c of list) { c.disabled = false; c.removeAttribute("aria-busy"); }
+      // Disabling a control drops the focus to <body>: give it back, unless the action moved it somewhere on purpose.
+      if (list.includes(had) && had.isConnected && document.activeElement === document.body) had.focus();
+    }
+  }
+
+  /** Copy to the clipboard. navigator.clipboard needs HTTPS or localhost, and the gateway is often reached over plain HTTP on a LAN. */
+  async function copyText(text) {
+    try { await navigator.clipboard.writeText(text); return true; } catch { /* insecure context, or refused */ }
+    const area = h("textarea", { readOnly: true, value: text, class: "sr-only" });
+    document.body.append(area);
+    area.select();
+    let ok = false;
+    try { ok = document.execCommand("copy"); } catch { /* not supported */ }
+    area.remove();
+    return ok;
+  }
+
+  /** Put a Show/Hide toggle next to a password input, so a long password can be checked before it is saved. */
+  function withReveal(input) {
+    input.dataset.reveal = "1";
+    const toggle = h("button", { type: "button", class: "reveal", "aria-pressed": "false", "aria-label": "Show password", onclick: () => {
+      const show = input.type === "password";
+      input.type = show ? "text" : "password";
+      toggle.setAttribute("aria-pressed", String(show));
+    } }, "Show");
+    const wrap = h("div", { class: "pw" });
+    if (input.parentNode) input.replaceWith(wrap);
+    wrap.append(input, toggle);
+    return wrap;
+  }
+
+  /** Modal yes/no question: unlike confirm() it is styled, readable in context and does not freeze the page. Resolves to true or false. */
+  function confirmDialog({ title, message, confirmLabel = "Confirm", danger = false }) {
+    return new Promise((resolve) => {
+      const cancel = h("button", { type: "button", onclick: () => dialog.close("") }, "Cancel");
+      const dialog = h("dialog", { "aria-labelledby": "dlg-title" },
+        h("form", { method: "dialog", onsubmit: (ev) => { ev.preventDefault(); dialog.close("yes"); } },
+          h("h2", { id: "dlg-title", class: "dlg-title" }, title),
+          message.split("\n\n").map((p) => h("p", {}, p)),
+          h("div", { class: "buttons" }, cancel, h("button", { type: "submit", class: danger ? "danger-fill" : "primary" }, confirmLabel))));
+      dialog.addEventListener("close", () => { resolve(dialog.returnValue === "yes"); dialog.remove(); });
+      dialog.addEventListener("click", (ev) => { if (ev.target === dialog) dialog.close(""); }); // a click on the backdrop cancels
+      document.body.append(dialog);
+      dialog.showModal();
+      cancel.focus(); // the safe answer is the one under the focus
+    });
+  }
+
   /** Modal password prompt (a native prompt() would show the password in clear). Resolves to the text or null. */
   function askPassword(title) {
     return new Promise((resolve) => {
@@ -309,9 +371,9 @@
           if (pw.value !== again.value) { error.textContent = "The two passwords differ."; error.hidden = false; return; }
           dialog.close(pw.value);
         } },
-          h("h2", { style: "margin-top:0" }, title),
-          h("label", { for: "dlg-pw" }, "New password (10 characters or more)"), pw,
-          h("label", { for: "dlg-pw2" }, "Repeat it"), again, error,
+          h("h2", { class: "dlg-title" }, title),
+          h("label", { for: "dlg-pw" }, "New password (10 characters or more)"), withReveal(pw),
+          h("label", { for: "dlg-pw2" }, "Repeat it"), withReveal(again), error,
           h("div", { class: "buttons" },
             h("button", { type: "button", onclick: () => dialog.close("") }, "Cancel"),
             h("button", { type: "submit", class: "primary" }, "Save"))));
@@ -409,23 +471,37 @@
           h("dt", {}, "Accessories"), h("dd", {}, String(p.accessory_count)),
           h("dt", {}, "Updated"), h("dd", {}, fmtTime(p.updated_at)),
           p.last_error ? [h("dt", {}, "Last error"), h("dd", { class: "error" }, p.last_error)] : null)),
-      can("pairings:manage") ? h("button", { class: "danger", "data-fk": "remove:" + p.alias, onclick: () => removePairing(p) }, "Remove") : null))]);
+      can("pairings:manage") ? h("button", { class: "danger", "data-fk": "remove:" + p.alias, onclick: (ev) => removePairing(p, ev.currentTarget) }, "Remove") : null))]);
   });
 
-  async function removePairing(p) {
-    if (!confirm(`Remove the pairing “${p.alias}”?\n\nThe accessory is unpaired from this gateway and will accept a new controller.`)) return;
-    try {
-      await api("DELETE", `/v1/pairings/${encodeURIComponent(p.alias)}`);
-      toast(`Removed “${p.alias}”.`);
-    } catch (e) {
-      if (isAuthError(e)) return;
-      if (!confirm(`${e.message}\n\nForget it locally anyway? The accessory would stay paired to keys nobody holds, and would need a manual HomeKit reset.`)) return;
+  async function removePairing(p, button) {
+    const sure = await confirmDialog({
+      title: `Remove “${p.alias}”?`,
+      message: "The accessory is unpaired from this gateway and will accept a new controller.",
+      confirmLabel: "Remove", danger: true,
+    });
+    if (!sure) return;
+    const done = await busy(button, async () => {
       try {
-        await api("DELETE", `/v1/pairings/${encodeURIComponent(p.alias)}?force=true`);
-        toast(`Forgot “${p.alias}” locally.`);
-      } catch (e2) { toast(e2.message, true); return; }
-    }
-    loadPairings();
+        await api("DELETE", `/v1/pairings/${encodeURIComponent(p.alias)}`);
+        toast(`Removed “${p.alias}”.`);
+        return true;
+      } catch (e) {
+        if (isAuthError(e)) return false;
+        const force = await confirmDialog({
+          title: "Could not unpair the accessory",
+          message: `${e.message}\n\nForget it locally anyway? The accessory would stay paired to keys nobody holds, and would need a manual HomeKit reset.`,
+          confirmLabel: "Forget locally", danger: true,
+        });
+        if (!force) return false;
+        try {
+          await api("DELETE", `/v1/pairings/${encodeURIComponent(p.alias)}?force=true`);
+          toast(`Forgot “${p.alias}” locally.`);
+          return true;
+        } catch (e2) { toast(e2.message, true); return false; }
+      }
+    });
+    if (done) loadPairings();
   }
 
   // ----------------------------------------------------------------------------- accessories
@@ -499,7 +575,7 @@
     const cell = { valueEl, inputEl: null, key: k };
     state.cells.set(k, cell);
     state.index.set(k, ch);
-    const send = async (value) => {
+    const send = (value, controls) => busy(controls, async () => {
       try {
         const updated = await api("PUT", `/v1/pairings/${encodeURIComponent(acc.pairing)}/accessories/${acc.aid}/characteristics/${ch.iid}`, { value });
         applyValue(acc.pairing, acc.aid, ch.iid, updated.value);
@@ -514,7 +590,7 @@
           else input.value = ch.value ?? "";
         }
       }
-    };
+    });
     return h("tr", {},
       h("td", { class: "type" }, humanize(ch.type), h("small", {}, `iid ${ch.iid}${ch.min !== undefined ? ` · ${ch.min}–${ch.max}` : ""}`)),
       h("td", {}, valueEl),
@@ -525,8 +601,8 @@
     if (!ch.writable || !can("accessories:write")) return h("div", { class: "edit" }, h("span", { class: "ro" }, ch.readable ? "read-only" : ""));
     if (ch.format === "tlv8" || ch.format === "data") return h("div", { class: "edit" }, h("span", { class: "ro" }, "binary"));
     if (ch.format === "bool") {
-      if (!ch.readable) return h("div", { class: "edit" }, h("button", { onclick: () => send(true) }, "Trigger"));
-      const box = h("input", { type: "checkbox", checked: !!ch.value, "aria-label": humanize(ch.type), "data-fk": "ch:" + cell.key, onchange: (e) => send(e.target.checked) });
+      if (!ch.readable) return h("div", { class: "edit" }, h("button", { onclick: (e) => send(true, e.currentTarget) }, "Trigger"));
+      const box = h("input", { type: "checkbox", checked: !!ch.value, "aria-label": humanize(ch.type), "data-fk": "ch:" + cell.key, onchange: (e) => send(e.target.checked, e.target) });
       cell.inputEl = box;
       return h("div", { class: "edit" }, box);
     }
@@ -540,10 +616,10 @@
         options.map((v) => h("option", { value: String(v), selected: ch.readable && v === ch.value }, LABELS[ch.type]?.[v] ? `${LABELS[ch.type][v]} (${v})` : String(v))));
       cell.inputEl = select;
       if (ch.readable) {
-        select.onchange = () => send(Number(select.value));
+        select.onchange = () => send(Number(select.value), select);
         return h("div", { class: "edit" }, select);
       }
-      return h("div", { class: "edit" }, select, h("button", { onclick: () => select.value !== "" && send(Number(select.value)) }, "Send"));
+      return h("div", { class: "edit" }, select, h("button", { onclick: (e) => select.value !== "" && send(Number(select.value), [select, e.currentTarget]) }, "Send"));
     }
     const numeric = ch.format !== "string";
     const input = h("input", {
@@ -552,9 +628,10 @@
       value: ch.readable && ch.value != null ? ch.value : "", placeholder: ch.readable ? "" : "write-only",
     });
     cell.inputEl = input;
-    const go = () => { if (input.value === "") return; send(numeric ? Number(input.value) : input.value); };
+    const set = h("button", { onclick: () => go() }, ch.readable ? "Set" : "Send");
+    const go = () => { if (input.value === "") return; send(numeric ? Number(input.value) : input.value, [input, set]); };
     input.addEventListener("keydown", (e) => { if (e.key === "Enter") go(); });
-    return h("div", { class: "edit" }, input, h("button", { onclick: go }, ch.readable ? "Set" : "Send"));
+    return h("div", { class: "edit" }, input, set);
   }
 
   // ----------------------------------------------------------------------------- access (admin)
@@ -580,14 +657,22 @@
       h("p", { class: "muted" }, "For programs. A key carries only the scopes you give it, optionally for some pairings only, and can expire. The secret is shown once, at creation."),
       keysTable(keys),
       addKeyForm(scopes, pairings)]); // paint drops the nulls: replaceChildren(null) would insert the text "null"
+    if (state.focusKey) {
+      state.focusKey = false;
+      const banner = $("[data-banner]", view());
+      banner?.scrollIntoView({ block: "start" });
+      banner?.focus();
+    }
   });
 
   function usersTable(users) {
     const rows = users.map((u) => {
       const mine = u.id === state.me.user_id;
       const roleSel = h("select", { "aria-label": `Role of ${u.username}`, disabled: mine, onchange: async (e) => {
-        try { await api("PATCH", `/v1/users/${u.id}`, { role: e.target.value }); toast(`${u.username} is now ${e.target.value}.`); }
-        catch (err) { if (!isAuthError(err)) toast(err.message, true); }
+        await busy(e.target, async () => {
+          try { await api("PATCH", `/v1/users/${u.id}`, { role: e.target.value }); toast(`${u.username} is now ${e.target.value}.`); }
+          catch (err) { if (!isAuthError(err)) toast(err.message, true); }
+        });
         loadAccess();
       } }, Object.keys(ROLE_HELP).map((r) => h("option", { value: r, selected: r === u.role }, r)));
       return h("tr", {},
@@ -596,19 +681,27 @@
         h("td", {}, u.disabled ? h("span", { class: "badge bad" }, "disabled") : h("span", { class: "badge ok" }, "active")),
         h("td", { class: "nowrap" }, fmtTime(u.last_login_at, "never")),
         h("td", {}, h("div", { class: "row-actions" },
-          h("button", { onclick: async () => {
+          h("button", { onclick: async (ev) => {
+            const button = ev.currentTarget;
             const pw = await askPassword(`New password for ${u.username}`);
             if (!pw) return;
-            try { await api("PATCH", `/v1/users/${u.id}`, { password: pw }); toast(`Password changed; ${u.username} was signed out.`); }
-            catch (err) { if (!isAuthError(err)) toast(err.message, true); }
+            await busy(button, async () => {
+              try { await api("PATCH", `/v1/users/${u.id}`, { password: pw }); toast(`Password changed; ${u.username} was signed out.`); }
+              catch (err) { if (!isAuthError(err)) toast(err.message, true); }
+            });
           } }, "Reset password"),
-          mine ? null : h("button", { onclick: async () => {
-            try { await api("PATCH", `/v1/users/${u.id}`, { disabled: !u.disabled }); } catch (err) { if (!isAuthError(err)) toast(err.message, true); }
+          mine ? null : h("button", { onclick: async (ev) => {
+            await busy(ev.currentTarget, async () => {
+              try { await api("PATCH", `/v1/users/${u.id}`, { disabled: !u.disabled }); } catch (err) { if (!isAuthError(err)) toast(err.message, true); }
+            });
             loadAccess();
           } }, u.disabled ? "Enable" : "Disable"),
-          mine ? null : h("button", { class: "danger", onclick: async () => {
-            if (!confirm(`Delete the account “${u.username}”?`)) return;
-            try { await api("DELETE", `/v1/users/${u.id}`); toast(`Deleted ${u.username}.`); } catch (err) { if (!isAuthError(err)) toast(err.message, true); }
+          mine ? null : h("button", { class: "danger", onclick: async (ev) => {
+            const button = ev.currentTarget;
+            if (!await confirmDialog({ title: `Delete “${u.username}”?`, message: "The account is removed. This cannot be undone.", confirmLabel: "Delete", danger: true })) return;
+            await busy(button, async () => {
+              try { await api("DELETE", `/v1/users/${u.id}`); toast(`Deleted ${u.username}.`); } catch (err) { if (!isAuthError(err)) toast(err.message, true); }
+            });
             loadAccess();
           } }, "Delete"))));
     });
@@ -621,15 +714,17 @@
     const role = h("select", { id: "nu-role" }, Object.keys(ROLE_HELP).map((r) => h("option", { value: r, selected: r === "operator" }, `${r} — ${ROLE_HELP[r]}`)));
     return h("form", { class: "card form-card", onsubmit: async (e) => {
       e.preventDefault();
-      try {
-        await api("POST", "/v1/users", { username: name.value, password: pw.value, role: role.value });
-        toast(`Created ${name.value.trim().toLowerCase()}.`);
-        loadAccess();
-      } catch (err) { if (!isAuthError(err)) toast(err.message, true); }
+      await busy(e.submitter, async () => {
+        try {
+          await api("POST", "/v1/users", { username: name.value, password: pw.value, role: role.value });
+          toast(`Created ${name.value.trim().toLowerCase()}.`);
+          loadAccess();
+        } catch (err) { if (!isAuthError(err)) toast(err.message, true); }
+      });
     } },
       h("div", { class: "form-grid" },
         h("div", { class: "field" }, h("label", { for: "nu-name" }, "New account: username"), name),
-        h("div", { class: "field" }, h("label", { for: "nu-pw" }, "Password (10+ characters)"), pw),
+        h("div", { class: "field" }, h("label", { for: "nu-pw" }, "Password (10+ characters)"), withReveal(pw)),
         h("div", { class: "field" }, h("label", { for: "nu-role" }, "Role"), role),
         h("div", { class: "field" }, h("button", { type: "submit", class: "primary" }, "Add account"))));
   }
@@ -644,9 +739,12 @@
       h("td", { class: "nowrap" }, fmtTime(k.last_used_at, "never")),
       h("td", { class: "nowrap" }, fmtTime(k.expires_at, "never")),
       h("td", {}, h("span", { class: "badge " + (k.status === "active" ? "ok" : "bad") }, k.status)),
-      h("td", {}, k.status === "revoked" ? null : h("button", { class: "danger", onclick: async () => {
-        if (!confirm(`Revoke the key “${k.name}”? Programs using it stop working immediately.`)) return;
-        try { await api("DELETE", `/v1/keys/${k.id}`); toast(`Revoked ${k.name}.`); } catch (err) { if (!isAuthError(err)) toast(err.message, true); }
+      h("td", {}, k.status === "revoked" ? null : h("button", { class: "danger", onclick: async (ev) => {
+        const button = ev.currentTarget;
+        if (!await confirmDialog({ title: `Revoke “${k.name}”?`, message: "Programs using this key stop working immediately.", confirmLabel: "Revoke", danger: true })) return;
+        await busy(button, async () => {
+          try { await api("DELETE", `/v1/keys/${k.id}`); toast(`Revoked ${k.name}.`); } catch (err) { if (!isAuthError(err)) toast(err.message, true); }
+        });
         loadAccess();
       } }, "Revoke"))));
     return h("table", {}, h("thead", {}, h("tr", {}, ["Key", "Scopes", "Pairings", "Created", "Last used", "Expires", "Status", ""].map((t) => h("th", { class: t === "Created" || t.endsWith("used") || t === "Expires" ? "nowrap" : null }, t)))), h("tbody", {}, rows));
@@ -681,11 +779,15 @@
         restricted = aliasBoxes.filter((a) => a.box.checked).map((a) => a.p.alias);
         if (!restricted.length) return toast("Pick at least one pairing, or choose “All pairings”.", true);
       }
-      try {
-        const created = await api("POST", "/v1/keys", { name: name.value, scopes: chosen, pairings: restricted, expires_in_days: expiry.value ? Number(expiry.value) : null });
-        state.newKey = created;
-        loadAccess();
-      } catch (err) { if (!isAuthError(err)) toast(err.message, true); }
+      await busy(e.submitter, async () => {
+        try {
+          const created = await api("POST", "/v1/keys", { name: name.value, scopes: chosen, pairings: restricted, expires_in_days: expiry.value ? Number(expiry.value) : null });
+          state.newKey = created;
+          state.focusKey = true; // the secret is shown once, at the top: bring it into view
+          toast(`Key “${created.name}” created. Copy it now.`);
+          loadAccess();
+        } catch (err) { if (!isAuthError(err)) toast(err.message, true); }
+      });
     } },
       h("div", { class: "form-grid" },
         h("div", { class: "field wide" }, h("label", { for: "nk-name" }, "New API key: name"), name),
@@ -701,11 +803,12 @@
   function newKeyBanner() {
     const k = state.newKey;
     const input = h("input", { readOnly: true, value: k.key, "aria-label": "The new API key" });
+    input.addEventListener("focus", () => input.select());
     const copy = async () => {
-      try { await navigator.clipboard.writeText(k.key); toast("Key copied."); }
-      catch { input.select(); toast("Press Ctrl+C to copy the key.", false); }
+      if (await copyText(k.key)) toast("Key copied.");
+      else { input.select(); toast("Could not copy automatically: the key is selected, press Ctrl+C.", true); }
     };
-    return h("div", { class: "card banner" },
+    return h("div", { class: "card banner", role: "region", "aria-label": "New API key", "data-banner": "1", tabindex: "-1" },
       h("b", {}, `Key “${k.name}” created`),
       h("p", { class: "muted" }, "Copy it now: this is the only time it is shown. It cannot be retrieved later, only replaced."),
       h("div", { class: "secret" }, input, h("button", { onclick: copy }, "Copy")),
@@ -727,39 +830,52 @@
         state.me.kind === "user" ? h("form", { onsubmit: async (e) => {
           e.preventDefault();
           if (nw.value !== again.value) return toast("The two new passwords differ.", true);
-          try {
-            await api("POST", "/v1/auth/password", { current_password: cur.value, new_password: nw.value });
-            cur.value = nw.value = again.value = "";
-            toast("Password changed. Your other sessions were signed out.");
-          } catch (err) { if (!isAuthError(err)) toast(err.message, true); }
+          await busy(e.submitter, async () => {
+            try {
+              await api("POST", "/v1/auth/password", { current_password: cur.value, new_password: nw.value });
+              cur.value = nw.value = again.value = "";
+              toast("Password changed. Your other sessions were signed out.");
+            } catch (err) { if (!isAuthError(err)) toast(err.message, true); }
+          });
         } },
           h("h2", {}, "Change password"),
           h("div", { class: "form-grid" },
-            h("div", { class: "field" }, h("label", { for: "ap-cur" }, "Current password"), cur),
-            h("div", { class: "field" }, h("label", { for: "ap-new" }, "New password (10+ characters)"), nw),
-            h("div", { class: "field" }, h("label", { for: "ap-again" }, "Repeat the new password"), again),
+            h("div", { class: "field" }, h("label", { for: "ap-cur" }, "Current password"), withReveal(cur)),
+            h("div", { class: "field" }, h("label", { for: "ap-new" }, "New password (10+ characters)"), withReveal(nw)),
+            h("div", { class: "field" }, h("label", { for: "ap-again" }, "Repeat the new password"), withReveal(again)),
             h("div", { class: "field" }, h("button", { type: "submit", class: "primary" }, "Change password")))) : null));
   }
 
   // ----------------------------------------------------------------------------- boot
 
+  for (const input of document.querySelectorAll('#auth input[type="password"]')) withReveal(input);
+
   $("#login-form").addEventListener("submit", async (e) => {
     e.preventDefault();
-    try {
-      await api("POST", "/v1/auth/login", { username: $("#login-user").value, password: $("#login-password").value }, { quiet401: true });
-      $("#login-password").value = "";
-      await boot();
-    } catch (err) { showAuth("login", err.message); }
+    await busy(e.submitter, async () => {
+      try {
+        await api("POST", "/v1/auth/login", { username: $("#login-user").value, password: $("#login-password").value }, { quiet401: true });
+        $("#login-password").value = "";
+        await boot();
+      } catch (err) { showAuth("login", err.message); }
+    });
   });
 
   $("#setup-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     if ($("#setup-password").value !== $("#setup-confirm").value) return showAuth("setup", "The two passwords differ.");
-    try {
-      await api("POST", "/v1/auth/setup", { token: $("#setup-token").value.trim(), username: $("#setup-user").value, password: $("#setup-password").value }, { quiet401: true });
-      for (const id of ["setup-token", "setup-password", "setup-confirm"]) $("#" + id).value = "";
-      await boot();
-    } catch (err) { showAuth("setup", err.message); }
+    await busy(e.submitter, async () => {
+      try {
+        await api("POST", "/v1/auth/setup", { token: $("#setup-token").value.trim(), username: $("#setup-user").value, password: $("#setup-password").value }, { quiet401: true });
+        for (const id of ["setup-token", "setup-password", "setup-confirm"]) $("#" + id).value = "";
+        await boot();
+      } catch (err) { showAuth("setup", err.message); }
+    });
+  });
+
+  $("#setup-copy").addEventListener("click", async () => {
+    if (await copyText($("#setup-cmd").textContent)) toast("Command copied.");
+    else toast("Could not copy: select the command and press Ctrl+C.", true);
   });
 
   // Tab list keyboard support: arrows, Home and End move focus between the tabs; Enter or Space opens the focused one.

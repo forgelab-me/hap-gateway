@@ -3,7 +3,9 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
   <title>hap-gateway</title>
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="app.css">
 </head>
 <body>
@@ -38,14 +40,15 @@
   </section>
 
   <div id="app" hidden>
+    <a class="skip" href="#view">Skip to content</a>
     <header class="bar">
       <h1>hap-gateway</h1>
-      <nav id="tabs" role="tablist"></nav>
-      <span id="live" class="live" title="Live updates"><i></i><span>offline</span></span>
+      <nav aria-label="Sections"><div id="tabs" class="tabs" role="tablist"></div></nav>
+      <span id="live" class="live" role="status" title="Live updates" hidden><i aria-hidden="true"></i><span>offline</span></span>
       <span id="whoami" class="muted"></span>
       <button id="logout" class="link">Sign out</button>
     </header>
-    <main id="view"></main>
+    <main><div id="view" role="tabpanel" tabindex="-1"></div></main>
   </div>
 
   <div id="toasts" class="toasts" aria-live="polite"></div>

@@ -23,6 +23,7 @@
     openPair: null, // device id whose pairing form is open (pauses auto-refresh of the network tab)
     newKey: null, // a just-created API key, shown once until dismissed
     filter: "",
+    sig: null, // signature of what the view shows, so polling does not rebuild an unchanged page
     showAll: false,
     timer: null,
     eventsAbort: null,
@@ -51,10 +52,19 @@
     return el;
   }
 
+  /** A message that stays long enough to read, can be dismissed, and is paused while the pointer or focus is on it. */
   function toast(message, bad = false) {
-    const t = h("div", { class: "toast" + (bad ? " bad" : "") }, message);
-    $("#toasts").append(t);
-    setTimeout(() => t.remove(), bad ? 8000 : 3000);
+    const root = $("#toasts");
+    let timer = null;
+    const t = h("div", { class: "toast" + (bad ? " bad" : "") });
+    const close = () => { clearTimeout(timer); t.remove(); };
+    const arm = () => { clearTimeout(timer); timer = setTimeout(close, bad ? 12000 : 6000); };
+    t.append(h("span", {}, message), h("button", { type: "button", "aria-label": "Dismiss", onclick: close }, "×"));
+    for (const ev of ["mouseenter", "focusin"]) t.addEventListener(ev, () => clearTimeout(timer));
+    for (const ev of ["mouseleave", "focusout"]) t.addEventListener(ev, arm);
+    while (root.children.length >= 4) root.firstElementChild.remove();
+    root.append(t);
+    arm();
   }
 
   async function api(method, path, body, { quiet401 = false } = {}) {
@@ -155,7 +165,9 @@
     $("#app").hidden = false;
     $("#whoami").textContent = `${state.me.name} · ${state.me.role ?? state.me.kind}`;
     const tabs = TABS.filter((t) => t.show());
-    $("#tabs").replaceChildren(...tabs.map((t) => h("button", { role: "tab", "data-tab": t.id, onclick: () => switchTab(t.id) }, t.label)));
+    $("#tabs").replaceChildren(...tabs.map((t) => h("button", { role: "tab", id: "tab-" + t.id, "data-tab": t.id, "aria-controls": "view", tabindex: "-1", onclick: () => switchTab(t.id) }, t.label)));
+    // The live indicator only means something to someone who receives the events.
+    $("#live").hidden = !can("accessories:read");
     if (can("accessories:read")) startEvents();
     switchTab(tabs.some((t) => t.id === state.tab) ? state.tab : tabs[0].id);
   }
@@ -237,17 +249,50 @@
 
   function switchTab(name) {
     state.tab = name;
+    state.sig = null;
     clearInterval(state.timer);
     state.timer = null;
-    for (const b of document.querySelectorAll("#tabs button")) b.setAttribute("aria-selected", String(b.dataset.tab === name));
     const tab = TABS.find((t) => t.id === name);
+    for (const b of document.querySelectorAll("#tabs button")) {
+      const on = b.dataset.tab === name;
+      b.setAttribute("aria-selected", String(on));
+      b.tabIndex = on ? 0 : -1; // one tab stop for the whole tab list; arrow keys move inside it
+    }
+    $("#view").setAttribute("aria-labelledby", "tab-" + name);
+    document.title = `${tab.label} · hap-gateway`;
     tab.load();
     if (tab.poll) state.timer = setInterval(tab.load, tab.poll);
   }
 
   const view = () => $("#view");
-  const guard = (fn) => async () => {
-    try { await fn(); } catch (e) { if (!isAuthError(e)) view().replaceChildren(h("p", { class: "empty error" }, `Could not load: ${e.message}`)); }
+
+  /** Run fn, then put the focus back on the element with the same data-fk if fn rebuilt it. */
+  function keepFocus(fn) {
+    const fk = document.activeElement?.dataset?.fk;
+    fn();
+    if (fk) view().querySelector(`[data-fk="${CSS.escape(fk)}"]`)?.focus();
+  }
+
+  /** Replace the view, unless it already shows exactly this (same sig): a poll must not rebuild what the user is on. */
+  function paint(sig, nodes) {
+    if (sig != null && sig === state.sig) return;
+    state.sig = sig ?? null;
+    keepFocus(() => view().replaceChildren(...nodes.filter(Boolean)));
+  }
+
+  const sectionTitle = (text) => h("h2", { class: "sr-only" }, text);
+
+  /** Wrap a tab loader: a failure is shown in the view (with Retry) only if that tab is still the one on screen. */
+  const guard = (tab, fn) => {
+    const run = async () => {
+      try { await fn(); } catch (e) {
+        if (isAuthError(e) || state.tab !== tab) return;
+        paint(`err:${e.message}`, [h("div", { class: "empty" },
+          h("p", { class: "error" }, `Could not load: ${e.message}`),
+          h("button", { "data-fk": "retry", onclick: run }, "Retry"))]);
+      }
+    };
+    return run;
   };
 
   // ----------------------------------------------------------------------------- dialogs
@@ -279,33 +324,35 @@
 
   // ----------------------------------------------------------------------------- network
 
-  const loadNetwork = guard(async () => {
+  const loadNetwork = guard("network", async () => {
     if (state.openPair) return; // do not wipe a form being filled in
     const items = await api("GET", "/v1/discovery");
     if (state.tab !== "network" || state.openPair) return;
     if (!items.length) {
-      view().replaceChildren(h("p", { class: "empty" }, "No HomeKit accessory announced on the network yet. If the gateway runs in a container, it needs host networking to see multicast DNS."));
+      paint("empty", [sectionTitle("Network"), h("p", { class: "empty" }, "No HomeKit accessory announced on the network yet. If the gateway runs in a container, it needs host networking to see multicast DNS.")]);
       return;
     }
     const rows = items.map((d) => {
       let badge;
+      let hint = null;
       let action = null;
       if (d.pairing) badge = h("span", { class: "badge ok" }, `Managed as ${d.pairing}`);
       else if (!d.paired_to_a_controller) {
         badge = h("span", { class: "badge warn" }, "Ready to pair");
-        if (can("pairings:manage")) action = h("button", { class: "primary", onclick: () => openPairForm(d) }, "Pair…");
+        if (can("pairings:manage")) action = h("button", { class: "primary", "data-fk": "pair:" + d.device_id, onclick: () => openPairForm(d) }, "Pair…");
       } else {
-        badge = h("span", { class: "badge off", title: "Remove it from its current controller, or reset its HomeKit pairing, to pair it here." }, "Paired to another controller");
+        badge = h("span", { class: "badge off" }, "Paired to another controller");
+        hint = h("div", { class: "muted hint" }, "Remove it from its current controller, or reset its HomeKit pairing, to pair it here.");
       }
       return h("tr", { id: "dev-" + d.device_id.replace(/[^0-9a-z]/g, "") },
         h("td", {}, h("b", {}, d.name), h("div", { class: "muted mono" }, d.device_id)),
         h("td", {}, d.category.replace(/_/g, " ")),
         h("td", { class: "mono" }, `${d.addresses.join(", ") || "?"}:${d.port}`),
-        h("td", {}, badge),
+        h("td", {}, badge, hint),
         h("td", { class: "pair-cell" }, action));
     });
-    view().replaceChildren(
-      h("table", {}, h("thead", {}, h("tr", {}, ["Accessory", "Category", "Address", "Status", ""].map((t) => h("th", {}, t)))), h("tbody", {}, rows)));
+    paint(JSON.stringify(items), [sectionTitle("Network"),
+      h("table", {}, h("thead", {}, h("tr", {}, ["Accessory", "Category", "Address", "Status", ""].map((t) => h("th", {}, t)))), h("tbody", {}, rows))]);
   });
 
   function openPairForm(d) {
@@ -342,14 +389,16 @@
 
   // ----------------------------------------------------------------------------- pairings
 
-  const loadPairings = guard(async () => {
+  const loadPairings = guard("pairings", async () => {
     const items = await api("GET", "/v1/pairings");
     if (state.tab !== "pairings") return;
     if (!items.length) {
-      view().replaceChildren(h("p", { class: "empty" }, "No pairing yet. Pair an accessory from the Network tab."));
+      paint("empty", [sectionTitle("Pairings"), h("div", { class: "empty" },
+        h("p", {}, "No pairing yet. Pair an accessory from the Network tab."),
+        h("button", { class: "primary", onclick: () => switchTab("network") }, "Open the Network tab"))]);
       return;
     }
-    view().replaceChildren(...items.map((p) => h("div", { class: "card pairing-card" },
+    paint(JSON.stringify(items), [sectionTitle("Pairings"), ...items.map((p) => h("div", { class: "card pairing-card" },
       h("div", {},
         h("b", {}, p.name || p.alias), " ",
         p.available ? h("span", { class: "badge ok" }, "connected") : h("span", { class: "badge bad" }, "unavailable"),
@@ -360,7 +409,7 @@
           h("dt", {}, "Accessories"), h("dd", {}, String(p.accessory_count)),
           h("dt", {}, "Updated"), h("dd", {}, fmtTime(p.updated_at)),
           p.last_error ? [h("dt", {}, "Last error"), h("dd", { class: "error" }, p.last_error)] : null)),
-      can("pairings:manage") ? h("button", { class: "danger", onclick: () => removePairing(p) }, "Remove") : null)));
+      can("pairings:manage") ? h("button", { class: "danger", "data-fk": "remove:" + p.alias, onclick: () => removePairing(p) }, "Remove") : null))]);
   });
 
   async function removePairing(p) {
@@ -381,7 +430,7 @@
 
   // ----------------------------------------------------------------------------- accessories
 
-  const loadAccessories = guard(async () => {
+  const loadAccessories = guard("accessories", async () => {
     const accessories = await api("GET", "/v1/accessories");
     state.accessories = accessories;
     state.index.clear();
@@ -390,22 +439,28 @@
     if (state.tab === "accessories") renderAccessories();
   });
 
+  let accView = null; // { list, redraw } while the accessories tab is on screen
+
   function renderAccessories() {
+    // Already on screen: refresh the rows only, so the filter box (and what is typed in it) keeps the focus.
+    if (accView && accView.list.isConnected) { keepFocus(accView.redraw); return; }
+    accView = null;
     state.cells.clear();
     if (!state.accessories.length) {
-      view().replaceChildren(h("p", { class: "empty" }, can("pairings:read")
-        ? "No accessory to show. Pair one from the Network tab, or wait while a pairing connects."
-        : "No accessory to show."));
+      paint("empty", [sectionTitle("Accessories"), h("div", { class: "empty" },
+        h("p", {}, can("pairings:read")
+          ? "No accessory to show. Pair one from the Network tab, or wait while a pairing connects."
+          : "No accessory to show."),
+        can("pairings:read") ? h("button", { class: "primary", onclick: () => switchTab("network") }, "Open the Network tab") : null)]);
       return;
     }
     const search = h("input", { type: "search", placeholder: "Filter characteristics…", value: state.filter, "aria-label": "Filter characteristics", oninput: (e) => { state.filter = e.target.value; redraw(); } });
     const all = h("input", { type: "checkbox", checked: state.showAll, onchange: (e) => { state.showAll = e.target.checked; redraw(); } });
     const list = h("div", {});
     const redraw = () => { state.cells.clear(); list.replaceChildren(...state.accessories.map((a, i) => accessoryEl(a, i === 0))); };
-    view().replaceChildren(h("div", { class: "toolbar" }, search, h("label", {}, all, "Show hidden and binary")), list);
+    paint(null, [sectionTitle("Accessories"), h("div", { class: "toolbar" }, search, h("label", {}, all, "Show hidden and binary")), list]);
     redraw();
-    search.focus();
-    search.setSelectionRange(search.value.length, search.value.length);
+    accView = { list, redraw };
   }
 
   function accessoryEl(acc, openByDefault) {
@@ -441,7 +496,7 @@
   function rowEl(acc, ch) {
     const k = key(acc.pairing, acc.aid, ch.iid);
     const valueEl = h("span", { class: "val" }, formatValue(ch));
-    const cell = { valueEl, inputEl: null };
+    const cell = { valueEl, inputEl: null, key: k };
     state.cells.set(k, cell);
     state.index.set(k, ch);
     const send = async (value) => {
@@ -471,7 +526,7 @@
     if (ch.format === "tlv8" || ch.format === "data") return h("div", { class: "edit" }, h("span", { class: "ro" }, "binary"));
     if (ch.format === "bool") {
       if (!ch.readable) return h("div", { class: "edit" }, h("button", { onclick: () => send(true) }, "Trigger"));
-      const box = h("input", { type: "checkbox", checked: !!ch.value, "aria-label": humanize(ch.type), onchange: (e) => send(e.target.checked) });
+      const box = h("input", { type: "checkbox", checked: !!ch.value, "aria-label": humanize(ch.type), "data-fk": "ch:" + cell.key, onchange: (e) => send(e.target.checked) });
       cell.inputEl = box;
       return h("div", { class: "edit" }, box);
     }
@@ -480,7 +535,7 @@
       ? Object.keys(LABELS[ch.type]).map(Number).filter((v) => (ch.min === undefined || v >= ch.min) && (ch.max === undefined || v <= ch.max))
       : null);
     if (options) {
-      const select = h("select", { "aria-label": humanize(ch.type) },
+      const select = h("select", { "aria-label": humanize(ch.type), "data-fk": "ch:" + cell.key },
         ch.readable ? null : h("option", { value: "" }, "Choose…"),
         options.map((v) => h("option", { value: String(v), selected: ch.readable && v === ch.value }, LABELS[ch.type]?.[v] ? `${LABELS[ch.type][v]} (${v})` : String(v))));
       cell.inputEl = select;
@@ -492,7 +547,7 @@
     }
     const numeric = ch.format !== "string";
     const input = h("input", {
-      type: numeric ? "number" : "text", "aria-label": humanize(ch.type),
+      type: numeric ? "number" : "text", "aria-label": humanize(ch.type), "data-fk": "ch:" + cell.key,
       min: ch.min, max: ch.max, step: ch.step ?? (numeric && ch.format !== "float" ? 1 : "any"),
       value: ch.readable && ch.value != null ? ch.value : "", placeholder: ch.readable ? "" : "write-only",
     });
@@ -504,20 +559,27 @@
 
   // ----------------------------------------------------------------------------- access (admin)
 
-  const loadAccess = guard(async () => {
+  /** What each role may do, in plain text: a tooltip on an option is out of reach of touch and keyboard users. */
+  function roleLegend() {
+    return h("p", { class: "muted hint" }, "Roles: ",
+      Object.entries(ROLE_HELP).flatMap(([r, text]) => [h("b", {}, r), ` — ${text}. `]));
+  }
+
+  const loadAccess = guard("access", async () => {
     const [users, keys, scopes, pairings] = await Promise.all([
       api("GET", "/v1/users"), api("GET", "/v1/keys"), api("GET", "/v1/auth/scopes"), api("GET", "/v1/pairings"),
     ]);
     if (state.tab !== "access") return;
-    view().replaceChildren(...[
+    paint(null, [
       state.newKey ? newKeyBanner() : null,
       h("div", { class: "section-head" }, h("h2", {}, "Accounts")),
       usersTable(users),
+      roleLegend(),
       addUserForm(scopes),
       h("div", { class: "section-head" }, h("h2", {}, "API keys")),
       h("p", { class: "muted" }, "For programs. A key carries only the scopes you give it, optionally for some pairings only, and can expire. The secret is shown once, at creation."),
       keysTable(keys),
-      addKeyForm(scopes, pairings)].filter(Boolean)); // replaceChildren(null) would insert the text "null"
+      addKeyForm(scopes, pairings)]); // paint drops the nulls: replaceChildren(null) would insert the text "null"
   });
 
   function usersTable(users) {
@@ -527,7 +589,7 @@
         try { await api("PATCH", `/v1/users/${u.id}`, { role: e.target.value }); toast(`${u.username} is now ${e.target.value}.`); }
         catch (err) { if (!isAuthError(err)) toast(err.message, true); }
         loadAccess();
-      } }, Object.keys(ROLE_HELP).map((r) => h("option", { value: r, selected: r === u.role, title: ROLE_HELP[r] }, r)));
+      } }, Object.keys(ROLE_HELP).map((r) => h("option", { value: r, selected: r === u.role }, r)));
       return h("tr", {},
         h("td", {}, h("b", {}, u.username), mine ? h("span", { class: "muted" }, " (you)") : null),
         h("td", {}, roleSel),
@@ -698,6 +760,16 @@
       for (const id of ["setup-token", "setup-password", "setup-confirm"]) $("#" + id).value = "";
       await boot();
     } catch (err) { showAuth("setup", err.message); }
+  });
+
+  // Tab list keyboard support: arrows, Home and End move focus between the tabs; Enter or Space opens the focused one.
+  $("#tabs").addEventListener("keydown", (e) => {
+    const tabs = [...document.querySelectorAll("#tabs button")];
+    const i = tabs.indexOf(document.activeElement);
+    const target = { ArrowRight: i + 1, ArrowLeft: i - 1, Home: 0, End: tabs.length - 1 }[e.key];
+    if (i < 0 || target === undefined) return;
+    e.preventDefault();
+    tabs[(target + tabs.length) % tabs.length].focus();
   });
 
   $("#logout").addEventListener("click", signOut);

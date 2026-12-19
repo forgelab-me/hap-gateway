@@ -20,7 +20,6 @@
     index: new Map(), // "pairing/aid/iid" -> characteristic object (shared with the rendered rows)
     cells: new Map(), // same key -> { valueEl, inputEl }
     open: new Set(),
-    openPair: null, // device id whose pairing form is open (pauses auto-refresh of the network tab)
     newKey: null, // a just-created API key, shown once until dismissed
     focusKey: false, // move the focus to the new-key banner on the next Access render
     filter: "",
@@ -121,6 +120,7 @@
     $("#login-form").hidden = mode !== "login";
     $("#setup-form").hidden = mode !== "setup";
     for (const id of ["login-error", "setup-error"]) { $("#" + id).hidden = true; }
+    for (const dlg of document.querySelectorAll("dialog")) dlg.close(); // a modal left open would sit on top of the sign-in form
     for (const input of document.querySelectorAll("#auth input[data-reveal]")) { // a revealed password must not stay revealed
       input.type = "password";
       input.parentNode.querySelector(".reveal").setAttribute("aria-pressed", "false");
@@ -287,6 +287,16 @@
 
   const sectionTitle = (text) => h("h2", { class: "sr-only" }, text);
 
+  /** Name each cell after its column, so a narrow screen can show the table as a list of labelled cards. */
+  function labelled(table) {
+    const heads = [...table.querySelectorAll("thead th")].map((th) => th.textContent);
+    for (const row of table.querySelectorAll("tbody tr")) {
+      [...row.children].forEach((td, i) => { if (heads[i]) td.dataset.label = heads[i]; });
+    }
+    table.classList.add("stack");
+    return table;
+  }
+
   /** Wrap a tab loader: a failure is shown in the view (with Retry) only if that tab is still the one on screen. */
   const guard = (tab, fn) => {
     const run = async () => {
@@ -387,9 +397,8 @@
   // ----------------------------------------------------------------------------- network
 
   const loadNetwork = guard("network", async () => {
-    if (state.openPair) return; // do not wipe a form being filled in
     const items = await api("GET", "/v1/discovery");
-    if (state.tab !== "network" || state.openPair) return;
+    if (state.tab !== "network") return;
     if (!items.length) {
       paint("empty", [sectionTitle("Network"), h("p", { class: "empty" }, "No HomeKit accessory announced on the network yet. If the gateway runs in a container, it needs host networking to see multicast DNS.")]);
       return;
@@ -414,38 +423,60 @@
         h("td", { class: "pair-cell" }, action));
     });
     paint(JSON.stringify(items), [sectionTitle("Network"),
-      h("table", {}, h("thead", {}, h("tr", {}, ["Accessory", "Category", "Address", "Status", ""].map((t) => h("th", {}, t)))), h("tbody", {}, rows))]);
+      labelled(h("table", {}, h("thead", {}, h("tr", {}, ["Accessory", "Category", "Address", "Status", ""].map((t) => h("th", {}, t)))), h("tbody", {}, rows)))]);
   });
 
+  /** 12345678 -> 123-45-678, as the code is printed on the accessory. */
+  const formatSetupCode = (text) => {
+    const d = text.replace(/\D/g, "").slice(0, 8);
+    return [d.slice(0, 3), d.slice(3, 5), d.slice(5)].filter(Boolean).join("-");
+  };
+
+  /** Pairing runs in a modal: it holds the page for up to 40 s, and a table cell is no place for a form. */
   function openPairForm(d) {
-    state.openPair = d.device_id;
-    const row = document.getElementById("dev-" + d.device_id.replace(/[^0-9a-z]/g, ""));
-    const cell = $(".pair-cell", row);
-    const code = h("input", { type: "text", inputmode: "numeric", autocomplete: "off", placeholder: "123-45-678", maxLength: 11, required: true, id: "pair-code" });
-    const alias = h("input", { type: "text", value: slug(d.name), pattern: "[a-z0-9][a-z0-9_\\-]{0,31}", required: true, id: "pair-alias" });
-    const status = h("span", { class: "muted" });
+    let pending = false;
+    const code = h("input", { type: "text", inputmode: "numeric", autocomplete: "off", placeholder: "123-45-678", maxLength: 10,
+      pattern: "[0-9]{3}-[0-9]{2}-[0-9]{3}", title: "8 digits, for instance 123-45-678", required: true, id: "pair-code", "aria-describedby": "pair-code-hint",
+      oninput: () => { code.value = formatSetupCode(code.value); } });
+    const alias = h("input", { type: "text", value: slug(d.name), pattern: "[a-z0-9][a-z0-9_\\-]{0,31}", required: true, id: "pair-alias", "aria-describedby": "pair-alias-hint" });
+    const status = h("p", { class: "muted", role: "status" });
     const submit = h("button", { type: "submit", class: "primary" }, "Pair");
-    const cancel = h("button", { type: "button", onclick: () => { state.openPair = null; loadNetwork(); } }, "Cancel");
-    const form = h("form", { class: "pair-form", onsubmit: async (ev) => {
-      ev.preventDefault();
-      submit.disabled = cancel.disabled = code.disabled = alias.disabled = true;
-      status.textContent = "Pairing… this can take up to 40 seconds.";
-      try {
-        await api("POST", "/v1/pairings", { device_id: d.device_id, setup_code: code.value, alias: alias.value });
-        toast(`Paired as “${alias.value}”.`);
-        state.openPair = null;
-        switchTab("pairings");
-      } catch (e) {
-        if (isAuthError(e)) return;
-        toast(e.message, true);
-        status.textContent = "";
-        submit.disabled = cancel.disabled = code.disabled = alias.disabled = false;
-      }
-    } },
-      h("div", { class: "field" }, h("label", { for: "pair-code" }, "Setup code (8 digits)"), code),
-      h("div", { class: "field" }, h("label", { for: "pair-alias" }, "Local name"), alias),
-      submit, cancel, status);
-    cell.replaceChildren(form);
+    const cancel = h("button", { type: "button", onclick: () => dialog.close() }, "Cancel");
+    const dialog = h("dialog", { "aria-labelledby": "pair-title" },
+      h("form", { onsubmit: async (ev) => {
+        ev.preventDefault();
+        pending = true;
+        const started = Date.now();
+        const tick = () => { status.textContent = `Pairing… ${Math.round((Date.now() - started) / 1000)} s (it can take up to 40 s)`; };
+        tick();
+        const timer = setInterval(tick, 1000);
+        await busy([submit, cancel, code, alias], async () => {
+          try {
+            await api("POST", "/v1/pairings", { device_id: d.device_id, setup_code: code.value, alias: alias.value });
+            toast(`Paired as “${alias.value}”.`);
+            dialog.close();
+            switchTab("pairings");
+          } catch (e) {
+            if (isAuthError(e)) return;
+            toast(e.message, true);
+            status.textContent = "";
+          }
+        });
+        clearInterval(timer);
+        pending = false;
+      } },
+        h("h2", { id: "pair-title", class: "dlg-title" }, `Pair “${d.name}”`),
+        h("label", { for: "pair-code" }, "Setup code (8 digits)"), code,
+        h("div", { id: "pair-code-hint", class: "muted hint" }, "Printed on the accessory, its box or its manual."),
+        h("label", { for: "pair-alias" }, "Local name"), alias,
+        h("div", { id: "pair-alias-hint", class: "muted hint" }, "How this accessory is called in the API: lower-case letters, digits, - and _."),
+        status,
+        h("div", { class: "buttons" }, cancel, submit)));
+    dialog.addEventListener("cancel", (ev) => { if (pending) ev.preventDefault(); }); // Escape does not abandon a pairing in flight
+    dialog.addEventListener("click", (ev) => { if (ev.target === dialog && !pending) dialog.close(); });
+    dialog.addEventListener("close", () => dialog.remove());
+    document.body.append(dialog);
+    dialog.showModal();
     code.focus();
   }
 
@@ -530,7 +561,7 @@
         can("pairings:read") ? h("button", { class: "primary", onclick: () => switchTab("network") }, "Open the Network tab") : null)]);
       return;
     }
-    const search = h("input", { type: "search", placeholder: "Filter characteristics…", value: state.filter, "aria-label": "Filter characteristics", oninput: (e) => { state.filter = e.target.value; redraw(); } });
+    const search = h("input", { type: "search", placeholder: "Filter by accessory, service, characteristic or value…", value: state.filter, "aria-label": "Filter accessories and characteristics", oninput: (e) => { state.filter = e.target.value; redraw(); } });
     const all = h("input", { type: "checkbox", checked: state.showAll, onchange: (e) => { state.showAll = e.target.checked; redraw(); } });
     const list = h("div", {});
     const redraw = () => { state.cells.clear(); list.replaceChildren(...state.accessories.map((a, i) => accessoryEl(a, i === 0))); };
@@ -542,7 +573,10 @@
   function accessoryEl(acc, openByDefault) {
     const id = `${acc.pairing}/${acc.aid}`;
     const filter = state.filter.trim().toLowerCase();
-    const services = acc.services.map((svc) => serviceEl(acc, svc, filter)).filter(Boolean);
+    // Every word typed must match the accessory (name, maker, model, pairing) or the characteristic (service, name, value).
+    const terms = filter.split(/\s+/).filter(Boolean);
+    const accText = [acc.name, acc.manufacturer, acc.model, acc.pairing].filter(Boolean).join(" ").toLowerCase();
+    const services = acc.services.map((svc) => serviceEl(acc, svc, terms, accText)).filter(Boolean);
     if (!services.length) return null;
     const el = h("details", { class: "acc", open: state.open.has(id) || (openByDefault && !state.open.has("seen")) || !!filter },
       h("summary", {}, h("span", { class: "name" }, acc.name || `Accessory ${acc.aid}`),
@@ -554,15 +588,17 @@
     return el;
   }
 
-  function serviceEl(acc, svc, filter) {
+  function serviceEl(acc, svc, terms, accText) {
     const chars = svc.characteristics.filter((ch) => {
       const advanced = ch.perms.includes("hd") || ch.format === "tlv8" || ch.format === "data";
       if (advanced && !state.showAll) return false;
-      return !filter || `${ch.type} ${svc.type}`.toLowerCase().includes(filter);
+      if (!terms.length) return true;
+      const charText = `${humanize(svc.type)} ${humanize(ch.type)} ${ch.type} ${svc.type} ${formatValue(ch)}`.toLowerCase();
+      return terms.every((t) => accText.includes(t) || charText.includes(t));
     });
     if (!chars.length) return null;
     const id = `${acc.pairing}/${acc.aid}/${svc.iid}`;
-    const el = h("details", { class: "svc", open: state.open.has(id) || (svc.primary && !state.open.has("seen")) || !!filter },
+    const el = h("details", { class: "svc", open: state.open.has(id) || (svc.primary && !state.open.has("seen")) || terms.length > 0 },
       h("summary", {}, h("b", {}, humanize(svc.type)), svc.primary ? " · primary" : ""),
       h("table", { class: "chars" }, h("tbody", {}, chars.map((ch) => rowEl(acc, ch)))));
     el.addEventListener("toggle", () => { state.open.add("seen"); el.open ? state.open.add(id) : state.open.delete(id); });
@@ -705,7 +741,7 @@
             loadAccess();
           } }, "Delete"))));
     });
-    return h("table", {}, h("thead", {}, h("tr", {}, ["Username", "Role", "Status", "Last sign-in", ""].map((t) => h("th", { class: t === "Last sign-in" ? "nowrap" : null }, t)))), h("tbody", {}, rows));
+    return labelled(h("table", {}, h("thead", {}, h("tr", {}, ["Username", "Role", "Status", "Last sign-in", ""].map((t) => h("th", { class: t === "Last sign-in" ? "nowrap" : null }, t)))), h("tbody", {}, rows)));
   }
 
   function addUserForm() {
@@ -747,7 +783,7 @@
         });
         loadAccess();
       } }, "Revoke"))));
-    return h("table", {}, h("thead", {}, h("tr", {}, ["Key", "Scopes", "Pairings", "Created", "Last used", "Expires", "Status", ""].map((t) => h("th", { class: t === "Created" || t.endsWith("used") || t === "Expires" ? "nowrap" : null }, t)))), h("tbody", {}, rows));
+    return labelled(h("table", {}, h("thead", {}, h("tr", {}, ["Key", "Scopes", "Pairings", "Created", "Last used", "Expires", "Status", ""].map((t) => h("th", { class: t === "Created" || t.endsWith("used") || t === "Expires" ? "nowrap" : null }, t)))), h("tbody", {}, rows)));
   }
 
   function addKeyForm(scopes, pairings) {

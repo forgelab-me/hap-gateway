@@ -77,10 +77,6 @@ tr:last-child td { border-bottom: 0; }
 .badge.ok { color: var(--ok); } .badge.warn { color: var(--warn); } .badge.bad { color: var(--bad); } .badge.off { color: var(--muted); }
 .badge.neutral { color: var(--text); border-color: var(--line-strong); }
 
-.pair-form { display: flex; gap: .5rem; flex-wrap: wrap; align-items: end; padding: .5rem 0 .25rem; }
-.pair-form label { margin: 0 0 .15rem; font-weight: 500; font-size: .85rem; }
-.pair-form .field { display: flex; flex-direction: column; }
-
 .pairing-card { display: flex; gap: 1rem; justify-content: space-between; align-items: center; margin-bottom: .6rem; flex-wrap: wrap; }
 .pairing-card dl { margin: .25rem 0 0; display: grid; grid-template-columns: auto 1fr; gap: .1rem .75rem; }
 .pairing-card dt { color: var(--muted); }
@@ -116,7 +112,16 @@ details.svc > summary b { color: var(--text); }
 
 @media (max-width: 640px) {
   main { padding: .6rem; }
-  table:not(.chars) { display: block; overflow-x: auto; }
+  /* Tables of records become a list of cards: each cell carries its column name (see labelled() in app.js). */
+  table.stack, table.stack tbody { display: block; }
+  table.stack thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+  table.stack tr { display: block; padding: .5rem .8rem; border-bottom: 1px solid var(--line); }
+  table.stack tr:last-child { border-bottom: 0; }
+  table.stack td { display: block; position: relative; padding: .25rem 0 .25rem 7rem; border: 0; min-height: 1.6rem; }
+  table.stack td[data-label]::before { content: attr(data-label); position: absolute; left: 0; top: .3rem; width: 6.5rem; color: var(--muted); font-size: .8125rem; }
+  table.stack td:not([data-label]) { padding-left: 0; }
+  table.stack td:empty { display: none; }
+  table.stack .row-actions { justify-content: flex-start; }
   .chars, .chars tbody { display: block; }
   .chars tr { display: grid; grid-template-columns: 1fr auto; gap: .1rem .75rem; padding: .4rem .8rem; border-bottom: 1px solid var(--line); }
   .chars tr:last-child { border-bottom: 0; }

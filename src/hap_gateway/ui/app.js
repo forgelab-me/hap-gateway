@@ -576,7 +576,7 @@
     if (!keys.length) return h("p", { class: "empty" }, "No API key yet.");
     const rows = keys.map((k) => h("tr", {},
       h("td", {}, h("b", {}, k.name), h("div", { class: "muted mono" }, k.prefix)),
-      h("td", {}, h("div", { class: "scopes" }, k.scopes.map((s) => h("span", { class: "badge off" }, s)))),
+      h("td", {}, h("div", { class: "scopes" }, k.scopes.map((s) => h("span", { class: "badge neutral" }, s)))),
       h("td", {}, k.pairings ? k.pairings.join(", ") : h("span", { class: "muted" }, "all")),
       h("td", { class: "nowrap" }, h("div", {}, fmtTime(k.created_at)), h("div", { class: "muted" }, `by ${k.created_by}`)),
       h("td", { class: "nowrap" }, fmtTime(k.last_used_at, "never")),
@@ -661,7 +661,7 @@
         h("dl", { class: "kv" },
           h("dt", {}, "Signed in as"), h("dd", {}, h("b", {}, state.me.name)),
           h("dt", {}, "Role"), h("dd", {}, `${state.me.role} — ${ROLE_HELP[state.me.role] ?? ""}`),
-          h("dt", {}, "Permissions"), h("dd", {}, h("div", { class: "scopes" }, state.me.scopes.map((s) => h("span", { class: "badge off" }, s))))),
+          h("dt", {}, "Permissions"), h("dd", {}, h("div", { class: "scopes" }, state.me.scopes.map((s) => h("span", { class: "badge neutral" }, s))))),
         state.me.kind === "user" ? h("form", { onsubmit: async (e) => {
           e.preventDefault();
           if (nw.value !== again.value) return toast("The two new passwords differ.", true);

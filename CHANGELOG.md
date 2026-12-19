@@ -7,6 +7,26 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- Admin UI: a **Controls** view for accessories (switches, sliders, labelled choices, units), the previous
+  table remaining as the **Inspector** view. Password fields have a Show toggle, the first-run page has a
+  copyable bootstrap command, and pairing happens in a dialog with a live elapsed-time status.
+
+### Changed
+
+- Admin UI: destructive actions ask for confirmation in a dialog instead of the browser's `confirm()`;
+  buttons are locked and show a spinner while a request runs; the accessories filter also matches device
+  names and values; tables become labelled cards on narrow screens; toasts stay longer, can be dismissed and
+  pause on hover; a load error offers a Retry button.
+
+### Fixed
+
+- Admin UI: contrast of input outlines and of the primary button in dark mode, touch target sizes, and the
+  16px field font that kept iOS from zooming. The tab bar is now keyboard accessible, pages are no longer
+  rebuilt (and the focus lost) on every refresh, and the live indicator is hidden for accounts that do not
+  receive events. A newly created API key is brought into view instead of appearing off screen.
+
 ## [0.1.0] - 2026-12-19
 
 ### Added

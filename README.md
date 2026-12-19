@@ -142,9 +142,11 @@ see depends on your role:
 - **Network** - what is announced on the LAN, with its status (*ready to pair*, *paired to another
   controller*, *managed here*), and a **Pair…** form for the 8-digit setup code.
 - **Pairings** - connection state and last error per pairing, **Remove**.
-- **Accessories** - services and characteristics with their current values, updated live; writable ones
-  can be edited in place (limits and allowed values come from the accessory). Hidden and binary
-  characteristics are behind a checkbox.
+- **Accessories** - current values, updated live. The **Controls** view shows each accessory as a card
+  (switches, sliders, choices, numbers with their unit); the **Inspector** view lists every service and
+  characteristic with its instance id and limits, hidden and binary ones behind a checkbox. Writable
+  values can be edited in place (limits and allowed values come from the accessory). The filter matches
+  accessory names, services, characteristics and values.
 - **Access** (admins) - accounts (add, change role, reset password, disable, delete) and API keys (create
   with scopes / pairings / expiry, revoke).
 - **Account** - who you are, your permissions, change your password.

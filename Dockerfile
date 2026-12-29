@@ -3,7 +3,7 @@
 # Pinned by digest so two builds give the same base; the tag is kept for readers. To take a newer Python
 # patch release or security fix: `docker pull python:3.13-slim`, then put its digest here
 # (`docker inspect python:3.13-slim --format '{{index .RepoDigests 0}}'`).
-ARG PYTHON_IMAGE=python:3.13-slim@sha256:8ecf205d1da0963036b80808e1d91b2a92c6eb305ecf9e663b5b4934e33d0f1f
+ARG PYTHON_IMAGE=python:3.15-slim@sha256:0f67aa500f18586fe4e9bb124c4431661e28e5254fddab76027fc8b8fc751b8a
 
 
 # --- build: everything pip needs, none of which ends up in the final image --------------------------------

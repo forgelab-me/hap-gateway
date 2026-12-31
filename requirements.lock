@@ -280,9 +280,9 @@ dbus-fast==5.2.0 \
     --hash=sha256:fc5845602cd734e01bcee84fc2ff08642987d95d42edb434d048103905d3173f \
     --hash=sha256:ff55fddbc7567cb39f10b5d7e9bed1f2b19c88fc1d18c86fa67ca06becfe8fe7
     # via bleak, bleak-retry-connector, bluetooth-adapters
-fastapi==0.168.5 \
-    --hash=sha256:2abdef5085a70245d5e87ba742ef791abf14417879a9cd4471192712b967df64 \
-    --hash=sha256:7d3b4f4377ac398b9e5ccb4bce7aa51f59151b871c6589cb09d5f6ec13e49706
+fastapi==0.169.1 \
+    --hash=sha256:2c3bdf812f96a5c4da374312e888acf53616422f1bd37245ad012d8fd8fb1538 \
+    --hash=sha256:36fc8b54417050d6f22dda732c604764e0a433130430019cca8b9ade5ebca995
     # via hap-gateway (pyproject.toml)
 h11==0.16.0 \
     --hash=sha256:4e35b956cf45792e4caa5885e69fba00bdbc6ffafbfa020300e549b208ee5ff1 \
